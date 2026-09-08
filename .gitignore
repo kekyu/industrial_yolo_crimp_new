@@ -1,0 +1,6 @@
+__pycache__/
+.idea/
+*.log
+*.lock
+_mask_stats_tmp.txt
+_git_tmp/
