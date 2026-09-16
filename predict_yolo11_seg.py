@@ -26,6 +26,7 @@
     3. 产物:
        - OUTPUT_DIR/pred_vis/  模型在新图上画出的线条(红=股线, 绿=边框, 带置信度)
        - OUTPUT_DIR/labelme/   LabelMe 格式 json(导入 LabelMe 微调)
+       - OUTPUT_DIR/labels/    后处理过的 YOLO-seg txt(平滑多边形, 可直接并入训练集 labels/)
 
 想先看模型在验证集的表现(训练时没见过的图),把 INPUT_DIR 改成:
   '/root/autodl-tmp/crimp/yolo_dataset/images/val'
@@ -47,6 +48,7 @@ OUTPUT_DIR = '/root/autodl-tmp/crimp/pred_output'  # 结果都输出到这
 CONF  = 0.5     # 置信度阈值: 实测 0.25 每张出 3~9 个重叠假框, 0.5 干净很多; 还是乱就再调高
 IMGSZ = 1024    # 和训练保持一致
 EXPORT_LABELME = True   # True = 同时导出 LabelMe json, 导入 labelme 人工微调
+EXPORT_YOLO_SEG = True  # True = 同时导出后处理过的 YOLO-seg txt(平滑多边形), 可直接并入训练集 labels/
 CLASS_NAMES = {0: 'copper strands', 1: 'crimp border'}
 # --- 台阶伪影缓解(2026-09) ---
 REFINE = True          # True = 两段式推理: 全图检测后按 bbox 裁剪 ROI 放大重推理(慢, 但轮廓细约一倍)
@@ -248,6 +250,24 @@ def export_labelme(image, out_dir):
         json.dump(d, f, ensure_ascii=False, indent=2)
 
 
+def export_yolo_seg(image, out_dir):
+    """把一张图的预测结果转成 YOLO-seg txt, 多边形取后处理过的(ROI 重推理 + Chaikin 平滑之后)。
+    每行: cls x1 y1 x2 y2 ...(按原图宽高归一化, 6 位小数), 和 train_yolo11_seg.py 的
+    convert_json 输出格式一致, 可直接并入训练集 labels/。没检出目标的图不写文件。"""
+    if not image['objs']:
+        return
+    stem = os.path.splitext(os.path.basename(image['path']))[0]
+    H, W = image['orig_shape'][:2]
+    lines = []
+    for obj in image['objs']:
+        norm = []
+        for x, y in obj['poly']:
+            norm += [f'{x / W:.6f}', f'{y / H:.6f}']
+        lines.append(f"{obj['cls']} " + ' '.join(norm))
+    with open(os.path.join(out_dir, stem + '.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
 def main():
     # 可选命令行参数: python predict_yolo11_seg.py [输入目录] [输出目录] [置信度]
     input_dir  = sys.argv[1] if len(sys.argv) > 1 else INPUT_DIR
@@ -275,6 +295,13 @@ def main():
             export_labelme(im, lm_dir)
         print(f'· LabelMe json 已导出: {lm_dir}/')
         print('  把 json 和对应原图放同一个文件夹, LabelMe 打开微调后并入训练集即可。')
+    if EXPORT_YOLO_SEG:
+        seg_dir = os.path.join(output_dir, 'labels')
+        os.makedirs(seg_dir, exist_ok=True)
+        for im in images:
+            export_yolo_seg(im, seg_dir)
+        n_seg = sum(1 for im in images if im['objs'])
+        print(f'· 后处理过的 YOLO-seg labels 已导出 {n_seg} 个 txt: {seg_dir}/ (平滑多边形, 可直接并入训练集)')
 
 
 if __name__ == '__main__':
