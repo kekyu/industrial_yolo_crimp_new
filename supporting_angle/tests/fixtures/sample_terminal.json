@@ -1,0 +1,54 @@
+{
+  "version": "5.5.0",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "crimp_border",
+      "points": [
+        [70, 340],
+        [110, 275],
+        [170, 250],
+        [260, 240],
+        [390, 248],
+        [510, 262],
+        [565, 300],
+        [570, 335],
+        [520, 352],
+        [380, 358],
+        [200, 355],
+        [95, 350]
+      ],
+      "group_id": null,
+      "description": "端子外部边界（绿色）",
+      "shape_type": "polygon",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "copper_strands",
+      "points": [
+        [120, 330],
+        [155, 285],
+        [225, 262],
+        [295, 258],
+        [315, 292],
+        [335, 258],
+        [410, 265],
+        [480, 292],
+        [500, 325],
+        [400, 342],
+        [230, 340],
+        [140, 335]
+      ],
+      "group_id": null,
+      "description": "内部导体区域（红/棕色），顶部中间带 V 型槽（far point 约 (315, 292)，位于质心之上，供后续凸缺陷步骤使用）",
+      "shape_type": "polygon",
+      "flags": {},
+      "mask": null
+    }
+  ],
+  "imagePath": "sample_terminal.png",
+  "imageData": null,
+  "imageHeight": 480,
+  "imageWidth": 640
+}
