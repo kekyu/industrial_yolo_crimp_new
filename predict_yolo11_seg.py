@@ -268,22 +268,28 @@ def export_yolo_seg(image, out_dir):
         f.write('\n'.join(lines) + '\n')
 
 
-def main():
+def main(input_dir=None, output_dir=None, conf=None, weights=None):
     # 可选命令行参数: python predict_yolo11_seg.py [输入目录] [输出目录] [置信度]
-    input_dir  = sys.argv[1] if len(sys.argv) > 1 else INPUT_DIR
-    output_dir = sys.argv[2] if len(sys.argv) > 2 else OUTPUT_DIR
-    conf = float(sys.argv[3]) if len(sys.argv) > 3 else CONF
+    # 也可由调用方(如 _ssh_predict.py 的本地 CPU 降级)直接传参, 传 None 时回退到模块常量。
+    if input_dir is None:
+        input_dir = sys.argv[1] if len(sys.argv) > 1 else INPUT_DIR
+    if output_dir is None:
+        output_dir = sys.argv[2] if len(sys.argv) > 2 else OUTPUT_DIR
+    if conf is None:
+        conf = float(sys.argv[3]) if len(sys.argv) > 3 else CONF
+    if weights is None:
+        weights = WEIGHTS
     from ultralytics import YOLO
-    if not os.path.isfile(WEIGHTS):
-        raise SystemExit(f'!! 找不到权重 {WEIGHTS}\n   先跑 train_yolo11_seg.py 训练完再来。')
+    if not os.path.isfile(weights):
+        raise SystemExit(f'!! 找不到权重 {weights}\n   先跑 train_yolo11_seg.py 训练完再来。')
     os.makedirs(input_dir, exist_ok=True)
     n_in = len([f for f in os.listdir(input_dir)
                 if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))])
     if n_in == 0:
         raise SystemExit(f'!! {input_dir} 里没有图片, 先把图传上去。')
     mode = '两段式(ROI 重推理+平滑)' if REFINE else '单次全图'
-    print(f'· 对 {n_in} 张图推理({mode}), 权重: {WEIGHTS}, 置信度: {conf}')
-    model = YOLO(WEIGHTS)
+    print(f'· 对 {n_in} 张图推理({mode}), 权重: {weights}, 置信度: {conf}')
+    model = YOLO(weights)
     images = predict_objects(model, input_dir, output_dir, conf, IMGSZ)
     n_labeled = sum(1 for im in images if im['objs'])
     print(f'· 模型标出了 {n_labeled}/{n_in} 张(没标出的调低置信度再看)')

@@ -4,3 +4,9 @@ __pycache__/
 *.lock
 _mask_stats_tmp.txt
 _git_tmp/
+.contour_editor_dirs.json
+.claude/settings.local.json
+
+# Python 虚拟环境(1GB+, 只留本地)
+.venv/
+venv/

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "crimpvision": {
+      "command": "python",
+      "args": ["mcp_server/server.py"],
+      "cwd": "C:\\IndustrialYOLO"
+    }
+  }
+}
