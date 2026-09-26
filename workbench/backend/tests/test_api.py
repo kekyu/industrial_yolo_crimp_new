@@ -161,3 +161,64 @@ def test_remeasure_400_inner_too_few_points():
     r = _remeasure(OUTER_RECT, '[[0,0],[10,10]]')
     assert r.status_code == 400
     assert '内轮廓至少 3 个点' in r.json()['detail']
+
+
+# ---- 批量检测 /api/batch ----
+
+def test_batch_503_no_model():
+    r = client.post('/api/batch', json={'folder': 'C:/any'})
+    assert r.status_code == 503
+
+
+def test_batch_400_folder_not_found():
+    app.app.state.model = FakeModel()
+    r = client.post('/api/batch', json={'folder': 'C:/definitely/not/exists_xyz'})
+    assert r.status_code == 400
+    assert '不存在' in r.json()['detail']
+
+
+def test_batch_404_unknown_id():
+    r = client.get('/api/batch/no-such-id')
+    assert r.status_code == 404
+
+
+def test_batch_ok_writes_images_and_csv(tmp_path):
+    """两张图跑批: 结果图落输出文件夹, 汇总 CSV 一行一图, 轮询到 finished。"""
+    import time
+    from io import BytesIO
+    from pathlib import Path
+    import numpy as np
+    from PIL import Image
+    from fakes import FakeResult
+
+    def rect(w, h, dx=0, dy=0):
+        return np.array([[dx, dy], [dx + w, dy], [dx + w, dy + h], [dx, dy + h]], dtype=float)
+
+    for name in ('a.jpg', 'b.jpg'):
+        buf = BytesIO()
+        Image.new('RGB', (200, 120), (40, 40, 40)).save(buf, format='JPEG')
+        (tmp_path / name).write_bytes(buf.getvalue())
+
+    app.app.state.model = FakeModel(FakeResult(
+        [rect(100, 40, 10, 10), rect(50, 20, 35, 20)], [1, 0], [0.9, 0.8]))
+    r = client.post('/api/batch', json={'folder': str(tmp_path)})
+    assert r.status_code == 200
+    body = r.json()
+    assert body['total'] == 2 and body['batch_id']
+    out = Path(body['output_dir'])
+
+    deadline = time.time() + 10
+    while True:
+        s = client.get('/api/batch/' + body['batch_id']).json()
+        if s['finished']:
+            break
+        assert time.time() < deadline, 'batch 未在 10s 内完成'
+        time.sleep(0.05)
+    assert s['done'] == 2 and s['current'] == ''
+    assert out.is_dir()
+    assert sorted(p.stem for p in out.glob('*.png')) == ['a', 'b']
+    csv_path = next(out.glob('*_measure.csv'))
+    # 注意 read_text 会做通用换行转换(CRLF→LF), 用 splitlines() 拆行
+    lines = csv_path.read_text(encoding='utf-8-sig').strip().splitlines()
+    assert lines[0].startswith('sample,ch_px,cw_px,aw_deg,la_px,status')
+    assert len(lines) == 3 and lines[1].startswith('a,') and lines[2].startswith('b,')

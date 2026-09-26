@@ -301,8 +301,72 @@ function onKeydown(e) {
   }
 }
 
+// ---- 批量检测: 填文件夹路径 → 后台跑批 → 轮询进度 ----
+
+const batchFolder = ref('')
+const batch = ref(null)        // {batch_id, total, done, finished, current, output_dir}
+const batchBusy = ref(false)
+const batchError = ref('')
+let batchTimer = null
+
+async function startBatch() {
+  const folder = batchFolder.value.trim()
+  if (!folder) {
+    ElMessage.warning('请先填写要检测的文件夹路径')
+    return
+  }
+  batchError.value = ''
+  batch.value = null
+  batchBusy.value = true
+  try {
+    const res = await fetch('/api/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder, imgsz: imgsz.value }),
+    })
+    if (!res.ok) {
+      const ct = res.headers.get('content-type') || ''
+      if (!ct.includes('json')) throw new Error('后端未启动,请双击 run_workbench.bat')
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('批量检测失败(' + res.status + ')'))
+    }
+    const data = await res.json()
+    batch.value = { ...data, done: 0, finished: false, current: '' }
+    batchTimer = setInterval(pollBatch, 1000)
+  } catch (e) {
+    batchError.value = e.message || '批量检测失败'
+    ElMessage.error(batchError.value)
+    batchBusy.value = false
+  }
+}
+
+async function pollBatch() {
+  try {
+    const res = await fetch('/api/batch/' + batch.value.batch_id)
+    if (!res.ok) {
+      clearInterval(batchTimer)
+      batchTimer = null
+      batchBusy.value = false
+      batchError.value = '批量任务查询失败,请查看后端窗口日志'
+      return
+    }
+    batch.value = await res.json()
+    if (batch.value.finished) {
+      clearInterval(batchTimer)
+      batchTimer = null
+      batchBusy.value = false
+      ElMessage.success('批量检测完成 ' + batch.value.done + '/' + batch.value.total + ' 张')
+    }
+  } catch (e) {
+    // 瞬时网络抖动忽略, 下个轮询周期再试
+  }
+}
+
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  if (batchTimer) clearInterval(batchTimer)
+})
 
 const pts = p => p.map(pt => pt.join(',')).join(' ')
 </script>
@@ -405,6 +469,29 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
                        :disabled="result.measures.length === 0">导出 CSV</el-button>
           </template>
         </el-card>
+        <el-card shadow="never" class="batch-card">
+          <template #header>批量检测</template>
+          <el-input v-model="batchFolder" placeholder="文件夹路径, 如 C:\工业图片\样张"
+                    clearable :disabled="batchBusy" />
+          <el-button type="primary" class="batch-btn" :loading="batchBusy"
+                     :disabled="batchBusy" @click="startBatch">批量检测</el-button>
+          <el-progress v-if="batch" class="batch-progress"
+                       :percentage="batch.total ? Math.round(batch.done / batch.total * 100) : 0"
+                       :status="batch.finished ? 'success' : undefined" />
+          <p v-if="batch && !batch.finished" class="edit-hint">
+            当前:{{ batch.current }} · {{ batch.done }}/{{ batch.total }}
+          </p>
+          <el-alert v-if="batch && batch.finished" type="success" show-icon :closable="false"
+                    class="batch-ok">
+            <template #title>
+              完成 {{ batch.done }}/{{ batch.total }} 张,结果已导出到新文件夹:
+            </template>
+            <p class="batch-path">{{ batch.output_dir }}</p>
+            <p class="edit-hint">结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里</p>
+          </el-alert>
+          <el-alert v-if="batchError" :title="batchError" type="error" show-icon closable
+                    @close="batchError = ''" class="batch-err" />
+        </el-card>
       </el-col>
     </el-row>
   </div>
@@ -443,4 +530,9 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .inner-v { stroke: #2a2aa5; }
 .edit-btn { width: 100%; margin-top: 12px; }
 .edit-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
+.batch-card { margin-top: 12px; }
+.batch-btn { width: 100%; margin-top: 10px; }
+.batch-progress { margin-top: 10px; }
+.batch-ok, .batch-err { margin-top: 10px; }
+.batch-path { color: #e8ecf4; word-break: break-all; margin: 4px 0 0; font-size: 12px; }
 </style>
