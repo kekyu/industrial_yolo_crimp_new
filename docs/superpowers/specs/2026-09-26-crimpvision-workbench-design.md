@@ -181,8 +181,8 @@ analyze_file(file_bytes, filename, imgsz) -> (status, sample, image_b64, measure
 `run_workbench.bat`:
 
 1. 检查 `models/best.onnx` 存在,缺失则弹提示并列出 `_ssh_export_onnx.py` 用法;
-2. `C:\IndustrialYOLO\.venv\Scripts\python.exe -m uvicorn backend.app:app --port 8765`;
-3. 自动打开浏览器 `http://localhost:8765`。
+2. `C:\IndustrialYOLO\.venv\Scripts\python.exe -m uvicorn workbench.backend.app:app --port 8765`(从项目根目录启动,workbench 是包);
+3. 等待 `/api/health` 就绪后自动打开浏览器 `http://localhost:8765`。
 
 演示全程本地、断网可用,不依赖 AutoDL 远程。
 
