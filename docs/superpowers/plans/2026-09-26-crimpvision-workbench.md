@@ -292,7 +292,7 @@ git commit -m "feat: 工作台骨架 + 单图推理与轮廓选择(engine Task1)
 - Modify: `workbench/backend/tests/test_engine.py`(追加测试)
 
 **Interfaces:**
-- Consumes: `run_detection` / `pick_contours`(Task 1);`measure_full.measure_all(outer, inner)`(返回 `[{'name','value','unit','line','pass'}]`,line 为 np.ndarray;外轮廓坏时抛 `geometry.GeometryError`,其 `.status` 为原因字符串);`measure_run.draw_one(stem, outer, inner, image_path, out_path, canvas_size)`(inner 可为 None;画完把 PNG 写到 out_path)
+- Consumes: `run_detection` / `pick_contours`(Task 1);`measure_full.measure_all(outer, inner)`(返回 `[{'name','value','unit','line','pass'}]`,line 为 np.ndarray;外轮廓坏时抛 `geometry.GeometryError`,其 `.status` 为原因字符串;**注意 inner 必须为点集,inner=None 会在 calculate_aw 内抛 ValueError,无内轮廓时改走 `_measures_without_inner`**);`measure_run.draw_one(stem, outer, inner, image_path, out_path, canvas_size)`(inner 可为 None;画完把 PNG 写到 out_path)
 - Produces(Task 3 依赖):
   - `engine.analyze_file(model, file_bytes, filename, imgsz, conf=engine.CONF) -> dict`,键恒为 `status/sample/image/measures/time_cost/error`(见 spec 4.2,`measures` 的 line 已转 list、value 可为 null)
 
@@ -368,6 +368,26 @@ def _measures_json(measures):
             for m in measures]
 
 
+def _measures_without_inner(outer):
+    """无内轮廓(copper strands 未检出)时的降级测量: Ch/Cw 照常, αw/La 为 None。
+
+    measure_all 内部的 calculate_aw 只接受点集、不接受 inner=None(实测抛
+    ValueError: cannot reshape array of size 1 into shape (2)), 故这条分支
+    不经过 measure_all; 数值口径与 measure_run._measure 的"只检出边框"分支一致
+    (round(float(x), 2))。
+    外轮廓坏时 measure_ch_cwm 抛 geometry.GeometryError, 由调用方转 geometry_error。
+    """
+    r = geometry.measure_ch_cwm(outer)
+    return [
+        {'name': 'Ch', 'value': round(float(r.ch), 2), 'unit': 'px',
+         'line': r.rect.ch_line, 'pass': None},
+        {'name': 'Cw', 'value': round(float(r.cwm), 2), 'unit': 'px',
+         'line': r.rect.cwm_line, 'pass': None},
+        {'name': 'αw', 'value': None, 'unit': 'deg', 'line': None, 'pass': None},
+        {'name': 'La', 'value': None, 'unit': 'px', 'line': None, 'pass': None},
+    ]
+
+
 def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
     """一条龙: 推理 → 测量 → 画线 → 组装结果 dict。
 
@@ -395,7 +415,9 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
                 'error': None}
 
     try:
-        measures = measure_all(outer, inner)
+        # 无内轮廓时不能走 measure_all(calculate_aw 不接受 None), 走降级列表
+        measures = (measure_all(outer, inner) if inner is not None
+                    else _measures_without_inner(outer))
     except geometry.GeometryError as exc:
         return {'status': 'geometry_error', 'sample': Path(filename).stem,
                 'image': _image_data_uri(file_bytes), 'measures': [],
