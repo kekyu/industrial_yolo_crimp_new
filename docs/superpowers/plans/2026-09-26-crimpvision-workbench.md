@@ -489,6 +489,11 @@ cd /c/IndustrialYOLO
 
 ```python
 # -*- coding: utf-8 -*-
+# 注意: `import app` 拿到的是 app.py 这个 *模块*, 不是 FastAPI 实例。
+# 因此 `TestClient(app)` 会 TypeError('module' object is not callable),
+# `app.state` 会 AttributeError。模块名 `app` 保留不变
+# (test_analyze_413_oversize 的 monkeypatch.setattr(app, 'MAX_UPLOAD_MB', ...) 必须打模块全局),
+# ASGI 实例统一走模块属性 `app.app`。
 import pytest
 from fastapi.testclient import TestClient
 
@@ -498,13 +503,13 @@ from fakes import FakeModel, FakeResult
 
 @pytest.fixture(autouse=True)
 def _reset_model():
-    """每个用例结束后清掉 app.state.model, 避免用例间状态污染。"""
+    """每个用例结束后清掉 app.app.state.model, 避免用例间状态污染。"""
     yield
-    if hasattr(app.state, 'model'):
-        delattr(app.state, 'model')
+    if hasattr(app.app.state, 'model'):
+        delattr(app.app.state, 'model')
 
 
-client = TestClient(app)   # 不用 with, 不触发 lifespan → 模型不加载
+client = TestClient(app.app)   # 不用 with, 不触发 lifespan → 模型不加载
 
 
 def test_health_503_when_model_not_ready():
@@ -519,14 +524,14 @@ def test_analyze_503_when_model_not_ready():
 
 
 def test_analyze_400_non_image_ext():
-    app.state.model = FakeModel()
+    app.app.state.model = FakeModel()
     r = client.post('/api/analyze', files={'file': ('x.txt', b'xx', 'text/plain')})
     assert r.status_code == 400
     assert '不支持' in r.json()['detail']
 
 
 def test_analyze_413_oversize(monkeypatch):
-    app.state.model = FakeModel()
+    app.app.state.model = FakeModel()
     monkeypatch.setattr(app, 'MAX_UPLOAD_MB', 0.00001)   # 上限压到 ~10 字节
     r = client.post('/api/analyze', files={'file': ('x.jpg', b'x' * 100, 'image/jpeg')})
     assert r.status_code == 413
@@ -538,7 +543,7 @@ def test_analyze_ok_with_fake_model():
     def rect(w, h, dx=0, dy=0):
         return np.array([[dx, dy], [dx + w, dy], [dx + w, dy + h], [dx, dy + h]], dtype=float)
 
-    app.state.model = FakeModel(FakeResult(
+    app.app.state.model = FakeModel(FakeResult(
         [rect(100, 40, 10, 10), rect(50, 20, 35, 20)], [1, 0], [0.9, 0.8]))
     from io import BytesIO
     from PIL import Image
@@ -554,7 +559,7 @@ def test_analyze_ok_with_fake_model():
 
 
 def test_health_ok_when_model_ready():
-    app.state.model = FakeModel()
+    app.app.state.model = FakeModel()
     assert client.get('/api/health').json() == {'status': 'ok'}
 ```
 
