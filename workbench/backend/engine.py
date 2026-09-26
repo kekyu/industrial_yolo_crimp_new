@@ -80,3 +80,96 @@ def pick_contours(objs):
             else:
                 inner = poly
     return outer, inner
+
+
+def _image_data_uri(img_bytes):
+    """bytes → data URI, mime 由 PIL 识别(format 小写, jpeg 归一成 jpg)。"""
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        fmt = (im.format or 'png').lower()
+    mime = 'jpeg' if fmt == 'jpeg' else fmt
+    return f'data:image/{mime};base64,' + base64.b64encode(img_bytes).decode('ascii')
+
+
+def _measures_json(measures):
+    """measure_all 的 line 是 np.ndarray, 转成 JSON 友好的 list。"""
+    return [{**m, 'line': m['line'].tolist() if m.get('line') is not None else None}
+            for m in measures]
+
+
+def _measures_without_inner(outer):
+    """无内轮廓(copper strands 未检出)时的降级测量: Ch/Cw 照常, αw/La 为 None。
+
+    measure_all 内部的 calculate_aw 只接受点集、不接受 inner=None, 故这条分支
+    不经过 measure_all; 数值口径与 measure_run._measure 的"只检出边框"分支一致
+    (round(float(x), 2))。
+    外轮廓坏时 measure_ch_cwm 抛 geometry.GeometryError, 由调用方转 geometry_error。
+    """
+    r = geometry.measure_ch_cwm(outer)
+    return [
+        {'name': 'Ch', 'value': round(float(r.ch), 2), 'unit': 'px',
+         'line': r.rect.ch_line, 'pass': None},
+        {'name': 'Cw', 'value': round(float(r.cwm), 2), 'unit': 'px',
+         'line': r.rect.cwm_line, 'pass': None},
+        {'name': 'αw', 'value': None, 'unit': 'deg', 'line': None, 'pass': None},
+        {'name': 'La', 'value': None, 'unit': 'px', 'line': None, 'pass': None},
+    ]
+
+
+def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
+    """一条龙: 推理 → 测量 → 画线 → 组装结果 dict。
+
+    返回:
+        {
+          'status': 'ok' | 'partial' | 'no_detection' | 'geometry_error',
+          'sample': 文件名去扩展名,
+          'image':  data URI(PNG 结果图; no_detection / geometry_error 时为原图),
+          'measures': [{name, value, unit, line, pass}, ...] 或 [],
+          'time_cost': {'detect_s': float, 'measure_s': float},
+          'error':   str(仅 geometry_error 有)
+        }
+    领域级失败一律转成 status, 不向调用方抛异常。
+    """
+    t0 = time.perf_counter()
+    objs = run_detection(model, file_bytes, imgsz, conf=conf)
+    detect_s = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    outer, inner = pick_contours(objs)
+    if outer is None:
+        return {'status': 'no_detection', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
+                'error': None}
+
+    try:
+        # 无内轮廓时不能走 measure_all(calculate_aw 不接受 None), 改走降级列表
+        measures = (measure_all(outer, inner) if inner is not None
+                    else _measures_without_inner(outer))
+    except geometry.GeometryError as exc:
+        return {'status': 'geometry_error', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
+                'error': exc.status}
+
+    # 画图: 原图 bytes 落临时文件, draw_one 输出 PNG 后读回, 临时目录立即删除
+    tmp = Path(tempfile.mkdtemp(prefix='cwbench_'))
+    try:
+        orig_path = tmp / f'{Path(filename).stem}.jpg'
+        orig_path.write_bytes(file_bytes)
+        png_path = tmp / f'{Path(filename).stem}.png'
+        with Image.open(io.BytesIO(file_bytes)) as im:
+            w, h = im.size
+        measure_run.draw_one(Path(filename).stem, outer, inner,
+                             orig_path, png_path, canvas_size=(w, h))
+        png_bytes = png_path.read_bytes()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    measure_s = time.perf_counter() - t1
+
+    status = 'partial' if inner is None else 'ok'
+    return {'status': status, 'sample': Path(filename).stem,
+            'image': _image_data_uri(png_bytes),
+            'measures': _measures_json(measures),
+            'time_cost': {'detect_s': round(detect_s, 2),
+                          'measure_s': round(measure_s, 2)},
+            'error': None}

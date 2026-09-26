@@ -47,3 +47,48 @@ def test_pick_contours_drops_degenerate_polys():
     objs = [{'poly': np.array([[0, 0], [1, 1]]), 'cls': 1, 'conf': 0.9}]
     outer, inner = engine.pick_contours(objs)
     assert outer is None and inner is None
+
+
+def test_analyze_file_ok():
+    outer = rect_points(100, 40, 10, 10)
+    inner = rect_points(50, 20, 35, 20)
+    model = FakeModel(FakeResult([outer, inner], [1, 0], [0.9, 0.8]))
+    res = engine.analyze_file(model, make_jpg_bytes(), '测试样本.jpg', imgsz=640)
+    assert res['status'] == 'ok'
+    assert res['sample'] == '测试样本'
+    assert res['image'].startswith('data:image/png;base64,')
+    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    ch = res['measures'][0]['value']
+    cw = res['measures'][1]['value']
+    assert ch > 0 and cw > ch
+    assert res['measures'][0]['pass'] is None
+    assert res['measures'][0]['line'] is not None
+    assert set(res['time_cost']) == {'detect_s', 'measure_s'}
+    assert res['error'] is None
+
+
+def test_analyze_file_no_detection():
+    model = FakeModel(FakeResult([], [], []))
+    jpg = make_jpg_bytes()
+    res = engine.analyze_file(model, jpg, 'x.jpg', imgsz=640)
+    assert res['status'] == 'no_detection'
+    assert res['measures'] == []
+    assert res['image'].startswith('data:image/jpeg;base64,')
+
+
+def test_analyze_file_partial_without_inner():
+    outer = rect_points(100, 40, 10, 10)
+    model = FakeModel(FakeResult([outer], [1], [0.9]))
+    res = engine.analyze_file(model, make_jpg_bytes(), 'x.jpg', imgsz=640)
+    assert res['status'] == 'partial'
+    assert res['measures'][0]['value'] > 0      # Ch 有值
+    assert res['measures'][2]['value'] is None  # αw 无内轮廓
+
+
+def test_analyze_file_geometry_error():
+    collinear = np.array([[0, 0], [10, 0], [20, 0], [30, 0], [40, 0]], dtype=float)
+    model = FakeModel(FakeResult([collinear], [1], [0.9]))
+    res = engine.analyze_file(model, make_jpg_bytes(), 'x.jpg', imgsz=640)
+    assert res['status'] == 'geometry_error'
+    assert res['error'] == 'degenerate_hull'
+    assert res['measures'] == []
