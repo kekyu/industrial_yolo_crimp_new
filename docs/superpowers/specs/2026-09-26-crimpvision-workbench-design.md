@@ -15,7 +15,7 @@
 
 | 决策 | 选择 | 理由 |
 |---|---|---|
-| 前端 | Vue 3 + Vite,单页,无 UI 库,手写 CSS | 用户只会 Vue,页面可自行维护;无组件库 = 少一个演示故障源 |
+| 前端 | Vue 3 + Vite + Element Plus(UI 组件库,少量自定义样式) | 用户只会 Vue,页面可自行维护;Upload/Descriptions/Loading 等现成组件,演示观感专业 |
 | 后端 | FastAPI + uvicorn(纯 Python 薄封装) | 复用现有 Python 推理/测量代码;构建后的前端 dist 由 FastAPI 托管,单进程 |
 | 推理 | ultralytics `YOLO(models/best.onnx)`,模型常驻内存 | 本地 .venv 已有 ultralytics 8.4.160 + onnxruntime;onnx 权重自动走 ONNX Runtime CPU 后端;常驻省掉每次 3~4s 加载 |
 | 演示形态 | 浏览器页面(现在),后期可 pywebview 套壳成 app | 用户已确认「现在做网页看效果 后期做 app」;前端只经 HTTP API 与后端通信,套壳时零改动 |
@@ -114,7 +114,9 @@ analyze_file(file_bytes, filename, imgsz) -> (status, sample, image_b64, measure
 
 ## 六、前端(Vue 3 单页)
 
-布局(手写 CSS,深色主题):
+依赖:`element-plus`(npm),全量引入(单页应用,包体积无所谓)。
+
+布局(Element Plus 组件 + 少量自定义样式,深色主题):
 
 ```
 ┌─────────────────────────────┬────────────────────────┐
@@ -127,6 +129,17 @@ analyze_file(file_bytes, filename, imgsz) -> (status, sample, image_b64, measure
 │                             │  [导出 CSV]            │
 └─────────────────────────────┴────────────────────────┘
 ```
+
+组件映射:
+
+| 界面元素 | Element Plus 组件 |
+|---|---|
+| 上传区(拖拽/点击) | `el-upload`(drag 模式,`auto-upload` 关闭,自己 fetch `/api/analyze`) |
+| 结果图 | `el-image` + `v-loading` 遮罩 |
+| 右侧数据面板 | `el-descriptions`(样本号、Ch/Cw/αw/La、status、耗时) |
+| 错误提示 | `el-alert`(常驻)或 `ElMessage`(短暂) |
+| imgsz 高级选项 | `el-radio-group` |
+| 导出按钮 | `el-button`(done 状态可用) |
 
 状态机:
 
@@ -180,4 +193,4 @@ analyze_file(file_bytes, filename, imgsz) -> (status, sample, image_b64, measure
 - 规格判定:`pass` 字段恒 null,公差规则库后续接入
 - mm 换算:无标定信息,面板只显示 px/deg(unit 由后端返回,前端原样显示,为后续 mm 留口)
 - 批量处理、历史记录、用户登录
-- 前端组件库/单测(功能优先,UI 细节后续调)
+- 前端单测(功能优先,UI 细节后续调)
