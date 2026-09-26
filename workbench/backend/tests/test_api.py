@@ -55,6 +55,25 @@ def test_analyze_413_oversize(monkeypatch):
     assert r.status_code == 413
 
 
+def test_analyze_500_internal_error_no_stack_leak(monkeypatch):
+    """引擎内部异常 → 500, 文案为后端统一提示, 不泄露堆栈。"""
+    from io import BytesIO
+    from PIL import Image
+
+    def boom(model, file_bytes, filename, imgsz):
+        raise RuntimeError('引擎内部错误')
+
+    app.app.state.model = FakeModel()
+    monkeypatch.setattr(app.engine, 'analyze_file', boom)
+    buf = BytesIO()
+    Image.new('RGB', (16, 16), (40, 40, 40)).save(buf, format='JPEG')
+    r = client.post('/api/analyze', data={'imgsz': '640'},
+                    files={'file': ('x.jpg', buf.getvalue(), 'image/jpeg')})
+    assert r.status_code == 500
+    assert set(r.json().keys()) == {'detail'}
+    assert r.json()['detail'] == '分析失败, 请查看后端窗口日志'
+
+
 def test_analyze_ok_with_fake_model():
     import numpy as np
 

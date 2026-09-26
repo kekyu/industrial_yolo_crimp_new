@@ -11,6 +11,11 @@
 
 模型由 app.py 在启动时加载一次(YOLO(models/best.onnx), ONNX Runtime CPU 后端),
 作为参数传入本模块 —— 本模块不自己加载模型, 方便测试注入 FakeModel。
+
+注意: 下方 sys.path.insert 是进程级副作用 —— crimp_measure / supporting_angle/src
+没有 __init__.py(受"不改动现有代码"约束), 只能临时把目录挂进 sys.path; 它影响
+同进程内后续所有 import 的解析, 未来维护者勿删(删则导入失败), 重构时需保留
+等价的路径注入。
 """
 import base64
 import io
