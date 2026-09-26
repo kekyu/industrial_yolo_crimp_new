@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 
 const analyzing = ref(false)
@@ -16,11 +16,21 @@ const lastGood = ref(null)      // 上次成功状态的快照, 重测失败时�
 const remeasuring = ref(false)
 const imgDims = ref(null)       // 结果图原始尺寸 {w, h}(SVG viewBox)
 const svgEl = ref(null)
-let drag = null                 // {poly: 'outer'|'inner', idx, moved}
+const wrapEl = ref(null)
+let drag = null                 // {poly: 'outer'|'inner', idx, moved} 拖顶点中
+let panning = null              // {x, y, cx, cy} 平移中(按下空白处)
+// 缩放/平移(仅作用于图片编辑区, 不影响页面其他元素)
+const zoom = ref(1)
+const pan = ref({ x: 0, y: 0 })
+const MIN_ZOOM = 0.5
+const MAX_ZOOM = 8
+// 撤回栈: 每个手势提交前的 {outer, inner, result} 整包快照, 弹出即恢复, 零后端请求
+const undoStack = ref([])
+const UNDO_DEPTH = 50
 
 const NAME_TEXT = { Ch: '压接高度 Ch', Cw: '可测压接宽度 Cw', αw: '支撑角 αw', La: '支撑间距 La' }
-const HIT_PX = 15    // 顶点命中半径(图像像素)
-const EDGE_TOL = 6   // 双击插点的边距容差(图像像素)
+const HIT_PX = 15    // 顶点命中半径(屏幕像素, 随缩放自适应)
+const EDGE_TOL = 6   // 双击插点的边距容差(屏幕像素, 随缩放自适应)
 const MIN_PTS = 3
 const clone = p => p ? p.map(pt => [...pt]) : null
 
@@ -31,6 +41,7 @@ async function onFileChange(uploadFile) {
   result.value = null
   analyzing.value = true
   origFile.value = file
+  undoStack.value = []
   const form = new FormData()
   form.append('file', file)
   form.append('imgsz', String(imgsz.value))
@@ -91,7 +102,7 @@ function exportCsv() {
   URL.revokeObjectURL(a.href)
 }
 
-// ---- 轮廓编辑(拖点 / 双击插点 / 右键删点, 手势后实时重测) ----
+// ---- 轮廓编辑(拖点 / 双击插点 / 右键删点 / 撤回 / 缩放平移) ----
 
 function toggleEdit() {
   if (editing.value) {
@@ -101,6 +112,8 @@ function toggleEdit() {
   editOuter.value = clone(result.value.outer)
   editInner.value = clone(result.value.inner)
   lastGood.value = { outer: clone(editOuter.value), inner: clone(editInner.value) }
+  undoStack.value = []
+  zoomReset()
   loadImgDims()
   editing.value = true
 }
@@ -112,19 +125,46 @@ function loadImgDims() {
   img.src = result.value.image
 }
 
+// 缩放(滚轮以鼠标位置为中心; 只作用于图片编辑区)
+function zoomAt(cx, cy, newZoom) {
+  newZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, newZoom))
+  const k = newZoom / zoom.value
+  pan.value = { x: cx - (cx - pan.value.x) * k, y: cy - (cy - pan.value.y) * k }
+  zoom.value = newZoom
+}
+
+function onWheel(e) {
+  if (!imgDims.value) return
+  const rect = wrapEl.value.getBoundingClientRect()
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15
+  zoomAt(e.clientX - rect.left, e.clientY - rect.top, zoom.value * factor)
+}
+
+function zoomBy(d) {
+  const rect = wrapEl.value.getBoundingClientRect()
+  zoomAt(rect.width / 2, rect.height / 2, zoom.value * (d > 0 ? 1.25 : 1 / 1.25))
+}
+
+function zoomReset() {
+  zoom.value = 1
+  pan.value = { x: 0, y: 0 }
+}
+
+// 屏幕坐标 → 图像坐标(getScreenCTM 含 CSS transform, 任意缩放下命中都准)
 function toImg(e) {
-  const rect = svgEl.value.getBoundingClientRect()
-  return [
-    (e.clientX - rect.left) / rect.width * imgDims.value.w,
-    (e.clientY - rect.top) / rect.height * imgDims.value.h,
-  ]
+  const pt = svgEl.value.createSVGPoint()
+  pt.x = e.clientX
+  pt.y = e.clientY
+  const p = pt.matrixTransform(svgEl.value.getScreenCTM().inverse())
+  return [p.x, p.y]
 }
 
 function hitVertex(p) {
+  const r = HIT_PX / Math.max(1, zoom.value)   // 屏幕上恒 ~15px, 高倍放大下更精准
   for (const [name, poly] of [['outer', editOuter.value], ['inner', editInner.value]]) {
     if (!poly) continue
     for (let i = 0; i < poly.length; i++) {
-      if (Math.hypot(poly[i][0] - p[0], poly[i][1] - p[1]) <= HIT_PX) return { poly: name, idx: i }
+      if (Math.hypot(poly[i][0] - p[0], poly[i][1] - p[1]) <= r) return { poly: name, idx: i }
     }
   }
   return null
@@ -133,27 +173,36 @@ function hitVertex(p) {
 function onSvgPointerDown(e) {
   if (remeasuring.value || !imgDims.value) return
   const hit = hitVertex(toImg(e))
-  if (!hit) return
   e.preventDefault()
-  drag = { poly: hit.poly, idx: hit.idx, moved: false }
   svgEl.value.setPointerCapture(e.pointerId)
+  if (hit) {
+    drag = { poly: hit.poly, idx: hit.idx, moved: false }
+  } else {
+    panning = { x: pan.value.x, y: pan.value.y, cx: e.clientX, cy: e.clientY }
+  }
 }
 
 function onSvgPointerMove(e) {
-  if (!drag || !imgDims.value) return
-  const p = toImg(e)
-  p[0] = Math.min(Math.max(p[0], 0), imgDims.value.w)
-  p[1] = Math.min(Math.max(p[1], 0), imgDims.value.h)
-  const poly = drag.poly === 'outer' ? editOuter.value : editInner.value
-  poly[drag.idx] = p
-  drag.moved = true
+  if (!imgDims.value) return
+  if (drag) {
+    const p = toImg(e)
+    p[0] = Math.min(Math.max(p[0], 0), imgDims.value.w)
+    p[1] = Math.min(Math.max(p[1], 0), imgDims.value.h)
+    const poly = drag.poly === 'outer' ? editOuter.value : editInner.value
+    poly[drag.idx] = p
+    drag.moved = true
+  } else if (panning) {
+    pan.value = { x: panning.x + (e.clientX - panning.cx), y: panning.y + (e.clientY - panning.cy) }
+  }
 }
 
 function onSvgPointerUp() {
-  if (!drag) return
-  const moved = drag.moved
-  drag = null
-  if (moved) commitEdit()
+  if (drag) {
+    const moved = drag.moved
+    drag = null
+    if (moved) commitEdit()
+  }
+  panning = null
 }
 
 function segHit(p, a, b) {
@@ -169,12 +218,13 @@ function segHit(p, a, b) {
 function onSvgDblClick(e) {
   if (remeasuring.value || !imgDims.value) return
   const p = toImg(e)
+  const tol = EDGE_TOL / Math.max(1, zoom.value)
   let best = null
   for (const poly of [editOuter.value, editInner.value]) {
     if (!poly) continue
     for (let i = 0; i < poly.length; i++) {
       const hit = segHit(p, poly[i], poly[(i + 1) % poly.length])
-      if (hit.d <= EDGE_TOL && (!best || hit.d < best.d)) {
+      if (hit.d <= tol && (!best || hit.d < best.d)) {
         best = { poly, idx: (i + 1) % poly.length, q: hit.q }
       }
     }
@@ -197,6 +247,7 @@ function deleteVertex(polyName, idx) {
 
 async function commitEdit() {
   lastGood.value = { outer: clone(editOuter.value), inner: clone(editInner.value) }
+  const prevResult = result.value
   remeasuring.value = true
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 30000)
@@ -216,7 +267,10 @@ async function commitEdit() {
     if (data.status === 'geometry_error') {
       throw new Error('轮廓无效:' + (data.error || '几何计算失败') + ',已还原')
     }
-    data.time_cost.detect_s = result.value ? result.value.time_cost.detect_s : 0
+    data.time_cost.detect_s = prevResult ? prevResult.time_cost.detect_s : 0
+    // 提交前的状态压栈 → 撤回一步即恢复当时的轮廓/数值/图
+    undoStack.value.push({ outer: lastGood.value.outer, inner: lastGood.value.inner, result: prevResult })
+    if (undoStack.value.length > UNDO_DEPTH) undoStack.value.shift()
     result.value = data
     editOuter.value = clone(data.outer)
     editInner.value = clone(data.inner)
@@ -229,6 +283,26 @@ async function commitEdit() {
     remeasuring.value = false
   }
 }
+
+function undo() {
+  if (remeasuring.value || !undoStack.value.length) return
+  const snap = undoStack.value.pop()
+  editOuter.value = snap.outer
+  editInner.value = snap.inner
+  result.value = snap.result
+  lastGood.value = { outer: clone(snap.outer), inner: clone(snap.inner) }
+}
+
+function onKeydown(e) {
+  if (!editing.value) return
+  if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'z') {
+    e.preventDefault()
+    undo()
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 const pts = p => p.map(pt => pt.join(',')).join(' ')
 </script>
@@ -259,23 +333,32 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
       <el-col :span="16">
         <el-card shadow="never" class="img-card" v-loading="analyzing"
                  element-loading-text="检测中(约 10 秒)…">
-          <!-- 编辑模式: 原图 + SVG 顶点/边叠加层(同源同尺寸, 天然对齐) -->
-          <div v-if="editing && imgDims" class="edit-wrap" v-loading="remeasuring"
-               element-loading-text="重测中…">
-            <img :src="result.image" class="edit-img" @dragstart.prevent />
-            <svg ref="svgEl" class="edit-svg" :viewBox="`0 0 ${imgDims.w} ${imgDims.h}`"
-                 preserveAspectRatio="none" @contextmenu.prevent
-                 @pointerdown="onSvgPointerDown" @pointermove="onSvgPointerMove"
-                 @pointerup="onSvgPointerUp" @dblclick="onSvgDblClick">
-              <polygon v-if="editOuter" :points="pts(editOuter)" class="poly outer" />
-              <polygon v-if="editInner" :points="pts(editInner)" class="poly inner" />
-              <circle v-for="(p, i) in editOuter" :key="'o' + i" :cx="p[0]" :cy="p[1]"
-                      r="4.5" class="vtx outer-v"
-                      @contextmenu.stop.prevent="deleteVertex('outer', i)" />
-              <circle v-for="(p, i) in editInner" :key="'i' + i" :cx="p[0]" :cy="p[1]"
-                      r="4.5" class="vtx inner-v"
-                      @contextmenu.stop.prevent="deleteVertex('inner', i)" />
-            </svg>
+          <!-- 编辑模式: 原图 + SVG 叠加层, 整体缩放(滚轮/按钮), 空白处拖动平移 -->
+          <div v-if="editing && imgDims" ref="wrapEl" class="edit-wrap"
+               v-loading="remeasuring" element-loading-text="重测中…" @wheel.prevent="onWheel">
+            <div class="zoom-toolbar">
+              <el-button size="small" circle @click="zoomBy(-0.25)">–</el-button>
+              <span class="zoom-pct">{{ Math.round(zoom * 100) }}%</span>
+              <el-button size="small" circle @click="zoomBy(0.25)">+</el-button>
+              <el-button size="small" @click="zoomReset">1:1</el-button>
+            </div>
+            <div class="edit-zoom"
+                 :style="{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }">
+              <img :src="result.image" class="edit-img" @dragstart.prevent />
+              <svg ref="svgEl" class="edit-svg" :viewBox="`0 0 ${imgDims.w} ${imgDims.h}`"
+                   preserveAspectRatio="none" @contextmenu.prevent
+                   @pointerdown="onSvgPointerDown" @pointermove="onSvgPointerMove"
+                   @pointerup="onSvgPointerUp" @dblclick="onSvgDblClick">
+                <polygon v-if="editOuter" :points="pts(editOuter)" class="poly outer" />
+                <polygon v-if="editInner" :points="pts(editInner)" class="poly inner" />
+                <circle v-for="(p, i) in editOuter" :key="'o' + i" :cx="p[0]" :cy="p[1]"
+                        r="4.5" class="vtx outer-v"
+                        @contextmenu.stop.prevent="deleteVertex('outer', i)" />
+                <circle v-for="(p, i) in editInner" :key="'i' + i" :cx="p[0]" :cy="p[1]"
+                        r="4.5" class="vtx inner-v"
+                        @contextmenu.stop.prevent="deleteVertex('inner', i)" />
+              </svg>
+            </div>
           </div>
           <template v-else>
             <el-image v-if="result" :src="result.image" fit="contain" class="result-img" />
@@ -311,7 +394,13 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
             <el-button v-if="editing" type="warning" plain class="edit-btn" @click="toggleEdit">
               完成编辑
             </el-button>
-            <p v-if="editing" class="edit-hint">拖动顶点移动 · 双击边插点 · 右键顶点删除</p>
+            <el-button v-if="editing" plain class="edit-btn"
+                       :disabled="!undoStack.length || remeasuring" @click="undo">
+              撤回 (Ctrl+Z)
+            </el-button>
+            <p v-if="editing" class="edit-hint">
+              拖动顶点移动 · 双击边插点 · 右键顶点删除 · 滚轮缩放 · 空白处拖动平移
+            </p>
             <el-button type="success" class="export" @click="exportCsv"
                        :disabled="result.measures.length === 0">导出 CSV</el-button>
           </template>
@@ -332,12 +421,20 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .result-img { width: 100%; }
 .export { width: 100%; margin-top: 12px; }
 .err-text { color: #f56c6c; margin: 8px 0 0; font-size: 13px; }
-.edit-wrap { position: relative; line-height: 0; }
+.edit-wrap { position: relative; line-height: 0; overflow: hidden; }
+.edit-zoom { position: relative; width: 100%; transform-origin: 0 0; }
 .edit-img { width: 100%; display: block; }
 .edit-svg {
   position: absolute; inset: 0; width: 100%; height: 100%;
   cursor: crosshair; touch-action: none;
 }
+.zoom-toolbar {
+  position: absolute; top: 8px; right: 8px; z-index: 3;
+  display: flex; gap: 4px; align-items: center;
+  background: rgba(16, 20, 28, 0.75); padding: 4px 6px; border-radius: 6px;
+}
+.zoom-toolbar .el-button + .el-button { margin-left: 0; }
+.zoom-pct { color: #e8ecf4; font-size: 12px; min-width: 44px; text-align: center; }
 .poly { fill: none; stroke-width: 2; pointer-events: stroke; }
 .poly.outer { stroke: #00b400; }
 .poly.inner { stroke: #2a2aa5; }
