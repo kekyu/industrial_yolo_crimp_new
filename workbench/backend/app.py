@@ -14,6 +14,8 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import cv2
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -66,6 +68,12 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640)):
     content = file.file.read()
     if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f'文件超过 {MAX_UPLOAD_MB}MB 上限')
+    # 内容校验挡住改扩展名伪装的非图片文件。
+    # 不用 PIL.Image.open: ultralytics 会 monkey-patch 它, 打开失败时触发
+    # pi-heif 的 pip AutoUpdate, 断网环境会卡住请求; cv2.imdecode 与下游
+    # ultralytics 实际解码器一致, 垃圾字节直接返回 None, 无网络副作用。
+    if cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR) is None:
+        raise HTTPException(400, '文件内容不是有效图片, 请上传 jpg/png/bmp 图片')
     try:
         return engine.analyze_file(app.state.model, content, file.filename, imgsz)
     except Exception:

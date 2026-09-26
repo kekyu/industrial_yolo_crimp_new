@@ -40,6 +40,14 @@ def test_analyze_400_non_image_ext():
     assert '不支持' in r.json()['detail']
 
 
+def test_analyze_400_fake_jpg_content():
+    """验收项: .txt 改名成 .jpg 上传 → 400, 提示文案含「请上传 jpg/png/bmp 图片」。"""
+    app.app.state.model = FakeModel()
+    r = client.post('/api/analyze', files={'file': ('x.jpg', b'this is not an image', 'image/jpeg')})
+    assert r.status_code == 400
+    assert '请上传 jpg/png/bmp 图片' in r.json()['detail']
+
+
 def test_analyze_413_oversize(monkeypatch):
     app.app.state.model = FakeModel()
     monkeypatch.setattr(app, 'MAX_UPLOAD_MB', 0.00001)   # 上限压到 ~10 字节
