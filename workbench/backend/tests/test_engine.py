@@ -92,3 +92,50 @@ def test_analyze_file_geometry_error():
     assert res['status'] == 'geometry_error'
     assert res['error'] == 'degenerate_hull'
     assert res['measures'] == []
+
+
+def test_analyze_file_returns_contours_for_editing():
+    """前端轮廓编辑需要多边形本身: analyze 结果要回传 outer/inner 点列表。"""
+    outer = rect_points(100, 40, 10, 10)
+    inner = rect_points(50, 20, 35, 20)
+    model = FakeModel(FakeResult([outer, inner], [1, 0], [0.9, 0.8]))
+    res = engine.analyze_file(model, make_jpg_bytes(), 'x.jpg', imgsz=640)
+    assert res['outer'] == [[10.0, 10.0], [110.0, 10.0], [110.0, 50.0], [10.0, 50.0]]
+    assert res['inner'] == [[35.0, 20.0], [85.0, 20.0], [85.0, 40.0], [35.0, 40.0]]
+
+
+def test_analyze_file_no_detection_contours_none():
+    model = FakeModel(FakeResult([], [], []))
+    res = engine.analyze_file(model, make_jpg_bytes(), 'x.jpg', imgsz=640)
+    assert res['outer'] is None and res['inner'] is None
+
+
+def test_remeasure_ok():
+    """编辑后重测: 纯几何+画图, 无推理; 返回与 analyze 同构。"""
+    outer = rect_points(100, 40, 10, 10)
+    inner = rect_points(50, 20, 35, 20)
+    res = engine.remeasure(outer, inner, make_jpg_bytes(), 'x.jpg')
+    assert res['status'] == 'ok'
+    assert res['image'].startswith('data:image/png;base64,')
+    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert res['measures'][0]['value'] > 0 and res['measures'][1]['value'] > res['measures'][0]['value']
+    assert set(res['time_cost']) == {'detect_s', 'measure_s'}
+    assert res['error'] is None
+    assert res['outer'] == outer.tolist() and res['inner'] == inner.tolist()
+
+
+def test_remeasure_partial():
+    outer = rect_points(100, 40, 10, 10)
+    res = engine.remeasure(outer, None, make_jpg_bytes(), 'x.jpg')
+    assert res['status'] == 'partial'
+    assert res['measures'][0]['value'] > 0      # Ch 有值
+    assert res['measures'][2]['value'] is None  # αw 无内轮廓
+    assert res['outer'] == outer.tolist() and res['inner'] is None
+
+
+def test_remeasure_geometry_error():
+    collinear = np.array([[0, 0], [10, 0], [20, 0], [30, 0], [40, 0]], dtype=float)
+    res = engine.remeasure(collinear, None, make_jpg_bytes(), 'x.jpg')
+    assert res['status'] == 'geometry_error'
+    assert res['error'] == 'degenerate_hull'
+    assert res['measures'] == []

@@ -22,6 +22,18 @@ def _reset_model():
 client = TestClient(app.app)   # 不用 with, 不触发 lifespan → 模型不加载
 
 
+def _jpg(size=(200, 120)):
+    from io import BytesIO
+    from PIL import Image
+    buf = BytesIO()
+    Image.new('RGB', size, (40, 40, 40)).save(buf, format='JPEG')
+    return buf.getvalue()
+
+
+OUTER_RECT = '[[10,10],[110,10],[110,50],[10,50]]'
+INNER_RECT = '[[35,20],[85,20],[85,40],[35,40]]'
+
+
 def test_health_503_when_model_not_ready():
     r = client.get('/api/health')
     assert r.status_code == 503
@@ -98,3 +110,54 @@ def test_analyze_ok_with_fake_model():
 def test_health_ok_when_model_ready():
     app.app.state.model = FakeModel()
     assert client.get('/api/health').json() == {'status': 'ok'}
+
+
+def _remeasure(outer, inner='', file_bytes=None, filename='x.jpg'):
+    data = {'outer': outer, 'inner': inner}
+    return client.post('/api/remeasure', data=data,
+                       files={'file': (filename, file_bytes or _jpg(), 'image/jpeg')})
+
+
+def test_remeasure_ok_without_model():
+    """remeasure 纯几何, 不依赖模型: 模型未加载时也应 200(区别于 /api/analyze)。"""
+    r = _remeasure(OUTER_RECT, INNER_RECT)
+    assert r.status_code == 200
+    body = r.json()
+    assert body['status'] == 'ok'
+    assert [m['name'] for m in body['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert body['image'].startswith('data:image/png;base64,')
+    assert body['outer'] == [[10.0, 10.0], [110.0, 10.0], [110.0, 50.0], [10.0, 50.0]]
+
+
+def test_remeasure_partial_with_empty_inner():
+    """inner 空字符串(前端 partial 编辑场景)→ 200 partial, αw 为 None。"""
+    r = _remeasure(OUTER_RECT, '')
+    assert r.status_code == 200
+    body = r.json()
+    assert body['status'] == 'partial'
+    assert body['measures'][2]['value'] is None
+    assert body['inner'] is None
+
+
+def test_remeasure_400_bad_json():
+    r = _remeasure('not a json')
+    assert r.status_code == 400
+    assert '轮廓数据无效' in r.json()['detail']
+
+
+def test_remeasure_400_too_few_points():
+    r = _remeasure('[[0,0],[10,10]]')
+    assert r.status_code == 400
+    assert '至少 3 个点' in r.json()['detail']
+
+
+def test_remeasure_400_non_numeric_coords():
+    r = _remeasure('[[0,0],["a","b"],[2,2]]')
+    assert r.status_code == 400
+    assert '轮廓数据无效' in r.json()['detail']
+
+
+def test_remeasure_400_inner_too_few_points():
+    r = _remeasure(OUTER_RECT, '[[0,0],[10,10]]')
+    assert r.status_code == 400
+    assert '内轮廓至少 3 个点' in r.json()['detail']

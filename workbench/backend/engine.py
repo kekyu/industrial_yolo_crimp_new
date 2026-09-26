@@ -8,6 +8,9 @@
       → measure_full.measure_all(outer, inner): Ch/Cw/αw/La
       → measure_run.draw_one(...): 画轮廓+测量线, 落临时 PNG
       → analyze_file(...): 组装 {status, sample, image, measures, time_cost}
+  编辑后重测(无推理):
+      → remeasure(outer, inner, file_bytes, filename): 同上但跳过 run_detection,
+        detect_s 恒 0.0, 与 analyze_file 返回同构
 
 模型由 app.py 在启动时加载一次(YOLO(models/best.onnx), ONNX Runtime CPU 后端),
 作为参数传入本模块 —— 本模块不自己加载模型, 方便测试注入 FakeModel。
@@ -120,41 +123,13 @@ def _measures_without_inner(outer):
     ]
 
 
-def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
-    """一条龙: 推理 → 测量 → 画线 → 组装结果 dict。
-
-    返回:
-        {
-          'status': 'ok' | 'partial' | 'no_detection' | 'geometry_error',
-          'sample': 文件名去扩展名,
-          'image':  data URI(PNG 结果图; no_detection / geometry_error 时为原图),
-          'measures': [{name, value, unit, line, pass}, ...] 或 [],
-          'time_cost': {'detect_s': float, 'measure_s': float},
-          'error':   str(仅 geometry_error 有)
-        }
-    领域级失败一律转成 status, 不向调用方抛异常。
-    """
-    t0 = time.perf_counter()
-    objs = run_detection(model, file_bytes, imgsz, conf=conf)
-    detect_s = time.perf_counter() - t0
-
+def _measure_draw(outer, inner, file_bytes, filename):
+    """测量 + 画图共享尾部: 返回 (image_data_uri, measures, measure_s)。
+    无内轮廓走 _measures_without_inner; 坏轮廓抛 geometry.GeometryError,
+    由调用方转 geometry_error 状态。"""
     t1 = time.perf_counter()
-    outer, inner = pick_contours(objs)
-    if outer is None:
-        return {'status': 'no_detection', 'sample': Path(filename).stem,
-                'image': _image_data_uri(file_bytes), 'measures': [],
-                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
-                'error': None}
-
-    try:
-        # 无内轮廓时不能走 measure_all(calculate_aw 不接受 None), 改走降级列表
-        measures = (measure_all(outer, inner) if inner is not None
-                    else _measures_without_inner(outer))
-    except geometry.GeometryError as exc:
-        return {'status': 'geometry_error', 'sample': Path(filename).stem,
-                'image': _image_data_uri(file_bytes), 'measures': [],
-                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
-                'error': exc.status}
+    measures = (measure_all(outer, inner) if inner is not None
+                else _measures_without_inner(outer))
 
     # 画图: 原图 bytes 落临时文件, draw_one 输出 PNG 后读回, 临时目录立即删除
     tmp = Path(tempfile.mkdtemp(prefix='cwbench_'))
@@ -169,12 +144,75 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
         png_bytes = png_path.read_bytes()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    measure_s = time.perf_counter() - t1
+    return _image_data_uri(png_bytes), measures, time.perf_counter() - t1
+
+
+def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
+    """一条龙: 推理 → 测量 → 画线 → 组装结果 dict。
+
+    返回:
+        {
+          'status': 'ok' | 'partial' | 'no_detection' | 'geometry_error',
+          'sample': 文件名去扩展名,
+          'image':  data URI(PNG 结果图; no_detection / geometry_error 时为原图),
+          'measures': [{name, value, unit, line, pass}, ...] 或 [],
+          'time_cost': {'detect_s': float, 'measure_s': float},
+          'error':   str(仅 geometry_error 有),
+          'outer'/'inner': 检出轮廓点列表(前端编辑用; 无时为 None)
+        }
+    领域级失败一律转成 status, 不向调用方抛异常。
+    """
+    t0 = time.perf_counter()
+    objs = run_detection(model, file_bytes, imgsz, conf=conf)
+    detect_s = time.perf_counter() - t0
+
+    outer, inner = pick_contours(objs)
+    if outer is None:
+        return {'status': 'no_detection', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
+                'error': None, 'outer': None, 'inner': None}
+
+    try:
+        image_uri, measures, measure_s = _measure_draw(outer, inner,
+                                                       file_bytes, filename)
+    except geometry.GeometryError as exc:
+        return {'status': 'geometry_error', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
+                'error': exc.status, 'outer': None, 'inner': None}
 
     status = 'partial' if inner is None else 'ok'
     return {'status': status, 'sample': Path(filename).stem,
-            'image': _image_data_uri(png_bytes),
+            'image': image_uri,
             'measures': _measures_json(measures),
             'time_cost': {'detect_s': round(detect_s, 2),
                           'measure_s': round(measure_s, 2)},
-            'error': None}
+            'error': None,
+            'outer': outer.tolist(),
+            'inner': inner.tolist() if inner is not None else None}
+
+
+def remeasure(outer, inner, file_bytes, filename):
+    """编辑后重测: 纯几何+画图, 无推理。返回与 analyze_file 同构的 dict
+    (time_cost.detect_s 恒 0.0), 前端复用同一响应形状做实时刷新。
+
+    outer/inner: (N,2) np.ndarray; inner 可为 None(仅外轮廓可编辑)。
+    """
+    try:
+        image_uri, measures, measure_s = _measure_draw(outer, inner,
+                                                       file_bytes, filename)
+    except geometry.GeometryError as exc:
+        return {'status': 'geometry_error', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'time_cost': {'detect_s': 0.0, 'measure_s': 0.0},
+                'error': exc.status, 'outer': None, 'inner': None}
+
+    status = 'partial' if inner is None else 'ok'
+    return {'status': status, 'sample': Path(filename).stem,
+            'image': image_uri,
+            'measures': _measures_json(measures),
+            'time_cost': {'detect_s': 0.0, 'measure_s': round(measure_s, 2)},
+            'error': None,
+            'outer': outer.tolist(),
+            'inner': inner.tolist() if inner is not None else None}
