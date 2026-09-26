@@ -11,3 +11,7 @@ _git_tmp/
 .venv/
 venv/
 .superpowers/
+
+# 前端依赖与构建产物
+workbench/frontend/node_modules/
+workbench/frontend/dist/
