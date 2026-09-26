@@ -26,7 +26,11 @@ async function onFileChange(uploadFile) {
       if (res.status === 400) throw new Error('请上传 jpg/png/bmp 图片')
       if (res.status === 413) throw new Error('文件超过 20MB,请压缩后重试')
       if (res.status === 503) throw new Error('模型未就绪:models/best.onnx 不存在或加载失败')
-      throw new Error('后端错误(' + res.status + '),请查看后端窗口日志')
+      // 区分「后端真的报错(JSON {detail})」与「dev 代理连不上后端(非 JSON)」
+      const ct = res.headers.get('content-type') || ''
+      if (!ct.includes('json')) throw new Error('后端未启动,请双击 run_workbench.bat')
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('后端错误(' + res.status + '),请查看后端窗口日志'))
     }
     const data = await res.json()
     result.value = data
@@ -37,7 +41,7 @@ async function onFileChange(uploadFile) {
     if (e.name === 'AbortError') {
       errorMsg.value = '检测超时(120s),请重试'
     } else if (e instanceof TypeError) {
-      errorMsg.value = '后端未启动或连接失败:请双击 run_workbench.bat'
+      errorMsg.value = '后端未启动,请双击 run_workbench.bat'
     } else {
       errorMsg.value = e.message || '请求失败'
     }
@@ -81,7 +85,7 @@ function exportCsv() {
           <el-radio-button :value="640">快 (imgsz 640)</el-radio-button>
           <el-radio-button :value="1024">细 (imgsz 1024)</el-radio-button>
         </el-radio-group>
-        <el-upload :auto-upload="false" :show-file-list="false"
+        <el-upload drag :auto-upload="false" :show-file-list="false"
                    accept=".jpg,.jpeg,.png,.bmp" :on-change="onFileChange"
                    :disabled="analyzing">
           <el-button type="primary" :loading="analyzing">
