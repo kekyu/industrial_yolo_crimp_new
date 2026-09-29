@@ -222,3 +222,317 @@ def test_batch_ok_writes_images_and_csv(tmp_path):
     lines = csv_path.read_text(encoding='utf-8-sig').strip().splitlines()
     assert lines[0].startswith('sample,ch_px,cw_px,aw_deg,la_px,status')
     assert len(lines) == 3 and lines[1].startswith('a,') and lines[2].startswith('b,')
+    # labels: 每张图一份 YOLO seg txt, 落 out/labels/{stem}.txt
+    # class 1 = crimp border (外), 0 = copper strands (内); 坐标归一化到 0-1
+    labels_dir = out / 'labels'
+    assert labels_dir.is_dir()
+    assert sorted(p.stem for p in labels_dir.glob('*.txt')) == ['a', 'b']
+    a_lines = (labels_dir / 'a.txt').read_text(encoding='utf-8').splitlines()
+    assert len(a_lines) == 2                          # outer + inner 各一行
+    assert a_lines[0].startswith('1 ')                # outer = class 1
+    assert a_lines[1].startswith('0 ')                # inner = class 0
+    # 归一化坐标: 0-1 之间, 6 位小数
+    first_coord = float(a_lines[0].split()[1])
+    assert 0.0 <= first_coord <= 1.0
+    # 原图 200x120, outer 第一个点 (10, 10) → 归一化 10/200=0.05, 10/120≈0.083333
+    assert abs(first_coord - 0.050000) < 1e-6
+
+
+# ---- 删除批次 /api/batches/{id} ----
+
+def _seed_store(tmp_path):
+    """注入一个 tmp 数据库给 app.state.store, 避免污染真实 crimp.db。
+    返回该 Store 实例。"""
+    db = app.store.Store(tmp_path / 'test.db')
+    app.app.state.store = db
+    return db
+
+
+def _seed_batch_with_samples(db, name='del-test'):
+    """建一个批次, 灌 2 个样本 + 4 个指标, 返回 batch_id。"""
+    batch_id = db.upsert_batch(name=name, unit='px', note='seed')
+    for sname, metrics_rows in [
+        ('s1', [{'name': 'CH', 'value': '210.0', 'unit': 'px', 'pass': 'unknown'},
+                {'name': 'CWM', 'value': '430.0', 'unit': 'px', 'pass': 'unknown'}]),
+        ('s2', [{'name': 'CH', 'value': '215.0', 'unit': 'px', 'pass': 'unknown'}]),
+    ]:
+        sid = db.upsert_sample(batch_id, name=sname, status='ok')
+        db.replace_metrics(sid, metrics_rows)
+    return batch_id
+
+
+def test_delete_batch_cascades(tmp_path):
+    """删 batches 一行 → 下属 samples/metrics 自动跟着消失 (schema ON DELETE CASCADE)。"""
+    db = _seed_store(tmp_path)
+    batch_id = _seed_batch_with_samples(db)
+
+    # 删前: 1 批 + 2 样 + 3 指标
+    assert len(db.list_batches()) == 1
+    assert len(db.list_samples(batch_id)) == 2
+    before_metric_count = db.conn.execute(
+        "SELECT COUNT(*) FROM metrics").fetchone()[0]
+    assert before_metric_count == 3
+
+    r = client.delete('/api/batches/' + str(batch_id))
+    assert r.status_code == 200
+    assert r.json() == {'deleted': batch_id, 'rows': 1}
+
+    # 删后: 批次没了, 样本也没了, 指标也没了
+    assert db.list_batches() == []
+    assert db.list_samples(batch_id) == []
+    after_metric_count = db.conn.execute(
+        "SELECT COUNT(*) FROM metrics").fetchone()[0]
+    assert after_metric_count == 0
+    # reports 表虽然没数据, 但表结构应该在, 不影响
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM reports WHERE batch_id=?",
+        (batch_id,)).fetchone()[0] == 0
+
+
+def test_delete_batch_404_when_not_exists(tmp_path):
+    """删一个不存在的 id → 404, 文案含「不存在」。"""
+    _seed_store(tmp_path)
+    r = client.delete('/api/batches/99999')
+    assert r.status_code == 404
+    assert '不存在' in r.json()['detail']
+
+
+def test_delete_batch_idempotent_second_call_404(tmp_path):
+    """删一次后, 同 id 再删 → 404 (没有残留)。"""
+    db = _seed_store(tmp_path)
+    batch_id = _seed_batch_with_samples(db)
+
+    first = client.delete('/api/batches/' + str(batch_id))
+    second = client.delete('/api/batches/' + str(batch_id))
+    assert first.status_code == 200
+    assert second.status_code == 404
+
+
+def test_delete_batch_does_not_touch_other_batches(tmp_path):
+    """删一批不影响另一批的样本/指标。"""
+    db = _seed_store(tmp_path)
+    keep_id = _seed_batch_with_samples(db, name='keep')
+    del_id = _seed_batch_with_samples(db, name='del')
+
+    r = client.delete('/api/batches/' + str(del_id))
+    assert r.status_code == 200
+
+    assert len(db.list_batches()) == 1
+    assert db.list_batches()[0]['id'] == keep_id
+    # 留下的批次样本数不变
+    assert len(db.list_samples(keep_id)) == 2
+    # 删掉的批次样本没了
+    assert db.list_samples(del_id) == []
+
+
+# ---- 持久态复核: outer/inner 存 db, 后端重启后还能捞出来 ----
+
+def test_schema_migrates_old_db_adds_outer_inner_columns(tmp_path):
+    """旧库(没 outer_json/inner_json 列) → Store() 启动时 ALTER 补上, 不丢数据。"""
+    import sqlite3
+    db_path = tmp_path / 'old.db'
+    # 手动造一个旧 schema 的库(模拟升级前), 不含 outer_json/inner_json
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript("""
+        CREATE TABLE batches (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+                             created_at TEXT, source_csv TEXT DEFAULT '', unit TEXT DEFAULT 'px',
+                             note TEXT DEFAULT '');
+        CREATE TABLE samples (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              batch_id INTEGER, no TEXT DEFAULT '', name TEXT,
+                              status TEXT DEFAULT '', overlay_path TEXT DEFAULT '',
+                              image_path TEXT DEFAULT '');
+        CREATE TABLE metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, sample_id INTEGER,
+                              seq INTEGER DEFAULT 0, name TEXT, value TEXT,
+                              unit TEXT DEFAULT '', pass TEXT DEFAULT 'unknown');
+    """)
+    conn.execute("INSERT INTO batches (name, created_at) VALUES ('old', '2026-01-01')")
+    conn.execute("INSERT INTO samples (batch_id, no, name, status) VALUES (1, '01', 's1', 'ok')")
+    conn.commit()
+    conn.close()
+
+    # 现在用 Store 打开: 应自动 ALTER 加两列, 旧行还在
+    db = app.store.Store(db_path)
+    cols = {row[1] for row in db.conn.execute("PRAGMA table_info(samples)")}
+    assert 'outer_json' in cols and 'inner_json' in cols
+    samples = db.list_samples(1)
+    assert len(samples) == 1
+    assert samples[0]['name'] == 's1'          # 旧行没丢
+    assert samples[0]['outer'] is None         # 旧列没有点集 → None
+
+
+def test_upsert_sample_persists_outer_inner_and_restores(tmp_path):
+    """upsert_sample 带 outer_json/inner_json → find_sample 还原成 outer/inner 列表。"""
+    db = _seed_store(tmp_path)
+    batch_id = db.upsert_batch(name='persist-test')
+    import json
+    outer = [[10, 10], [110, 10], [110, 50], [10, 50]]
+    inner = [[35, 20], [85, 20], [85, 40], [35, 40]]
+    db.upsert_sample(batch_id, name='s1', status='ok',
+                     outer_json=json.dumps(outer), inner_json=json.dumps(inner))
+
+    got = db.find_sample(batch_id, 's1')
+    assert got['outer'] == outer
+    assert got['inner'] == inner
+    # list_samples 也要还原
+    for s in db.list_samples(batch_id):
+        if s['name'] == 's1':
+            assert s['outer'] == outer and s['inner'] == inner
+
+
+def test_db_review_endpoints_load_persisted_contours(tmp_path):
+    """/api/ingest 带 outer/inner 存库 → GET /api/batches/{id}/samples 列出,
+    GET /api/batches/{id}/sample/{name} 回原图 data URI + outer/inner + measures。
+    模拟"后端重启"靠的是 db, 不靠内存 _BATCHES, 所以这条链路是永久可复核的入口。
+    """
+    db = _seed_store(tmp_path)
+    # 写一张真实图到磁盘, ingest 时 file_path 指向它, detail 接口要能读出来
+    img_path = tmp_path / 's1.png'
+    img_path.write_bytes(b'\x89PNG\r\n\x1a\n')   # PNG 魔数即可过 isfile 检查
+
+    outer = [[10, 10], [110, 10], [110, 50], [10, 50]]
+    r = client.post('/api/ingest', json={
+        'sample': 's1',
+        'measures': [{'name': 'Ch', 'value': '210.0', 'unit': 'px', 'pass': 'unknown'}],
+        'status': 'ok',
+        'batch_name': 'review-test',
+        'outer': outer,
+        'inner': None,
+        'file_path': str(img_path),
+    })
+    assert r.status_code == 200, r.text
+    batch_id = r.json()['batch_id']
+
+    # 列样本: outer 字段非空(列表)表示有轮廓可改
+    r = client.get('/api/batches/' + str(batch_id) + '/samples')
+    assert r.status_code == 200
+    rows = r.json()['samples']
+    assert len(rows) == 1 and rows[0]['sample'] == 's1'
+    assert rows[0]['outer'] == outer
+
+    # 单张详情: 回原图 data URI + outer/inner + measures(名字反查回 Ch)
+    r = client.get('/api/batches/' + str(batch_id) + '/sample/s1')
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data['sample'] == 's1'
+    assert data['image'].startswith('data:image/png;base64,')
+    assert data['outer'] == outer and data['inner'] is None
+    assert any(m['name'] == 'Ch' for m in data['measures'])   # CH 反查回 Ch
+    assert data['file_path'].endswith('s1.png')
+
+
+def test_ingest_syncs_png_and_labels_when_batch_has_results_dir(tmp_path):
+    """复核改轮廓保存时, batch 有 results_dir → 重画 PNG + 重写 labels .txt。
+
+    场景: 批量跑完写了一张 PNG + labels, 用户改了 outer 后保存, /api/ingest
+    要把 results_dir 里那张 PNG 和 labels 都覆盖更新。
+    """
+    from pathlib import Path
+    from PIL import Image
+    from io import BytesIO
+
+    db = _seed_store(tmp_path)
+    # 模拟批量跑完: 建一个 results_dir, 里面放"旧"的 PNG + labels + 原图
+    results_dir = tmp_path / 'fake_result'
+    results_dir.mkdir()
+    (results_dir / 'labels').mkdir()
+    # 原图(用 PIL 生成一张真实的 jpg, 让 remeasure 能读能画)
+    img_path = tmp_path / 's1.jpg'
+    Image.new('RGB', (200, 120), (40, 40, 40)).save(img_path, format='JPEG')
+    # "旧" PNG 和 labels(占位, 稍后应该被覆盖)
+    old_png = results_dir / 's1.png'
+    old_png.write_bytes(b'OLD-PNG-BYTES')
+    old_labels = results_dir / 'labels' / 's1.txt'
+    old_labels.write_text('1 0.000000 0.000000\n', encoding='utf-8')
+
+    # 建一个 batch, results_dir 写进 db(模拟 _batch_worker 入库)
+    batch_id = db.upsert_batch(name='sync-test', results_dir=str(results_dir))
+
+    # 调 /api/ingest: 带 batch_id + outer + file_path → 触发磁盘同步
+    outer = [[10, 10], [110, 10], [110, 50], [10, 50]]
+    inner = [[35, 20], [85, 20], [85, 40], [35, 40]]
+    r = client.post('/api/ingest', json={
+        'sample': 's1',
+        'measures': [{'name': 'Ch', 'value': '210.0', 'unit': 'px', 'pass': 'unknown'}],
+        'status': 'ok',
+        'batch_id': batch_id,
+        'outer': outer,
+        'inner': inner,
+        'file_path': str(img_path),
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # 同步成功: 返回了 PNG 和 labels 的路径
+    assert body['synced_png'].endswith('s1.png')
+    assert body['synced_labels'].endswith('s1.txt')
+
+    # PNG 被覆盖成真 PNG 字节(以 \x89PNG 开头), 不再是 OLD-PNG-BYTES
+    new_png_bytes = Path(body['synced_png']).read_bytes()
+    assert new_png_bytes[:8] == b'\x89PNG\r\n\x1a\n'
+    assert new_png_bytes != b'OLD-PNG-BYTES'
+
+    # labels 被重写: outer=class 1, inner=class 0, 坐标归一化
+    new_labels = Path(body['synced_labels']).read_text(encoding='utf-8').splitlines()
+    assert len(new_labels) == 2
+    assert new_labels[0].startswith('1 ') and new_labels[1].startswith('0 ')
+    # 第一个点 (10, 10) / 原图 200x120 → 0.050000, 0.083333
+    assert abs(float(new_labels[0].split()[1]) - 0.050000) < 1e-6
+    assert abs(float(new_labels[0].split()[2]) - (10/120)) < 1e-6
+
+    # db 里的 outer/inner 也被更新(同步失败不阻塞入库, 入库正常)
+    got = db.find_sample(batch_id, 's1')
+    assert got['outer'] == outer and got['inner'] == inner
+
+
+def test_ingest_skips_disk_sync_when_batch_has_no_results_dir(tmp_path):
+    """batch 没 results_dir(单图入库 / 老批次) → 不触发磁盘同步, 正常入库。"""
+    from pathlib import Path
+    from PIL import Image
+
+    db = _seed_store(tmp_path)
+    img_path = tmp_path / 's2.jpg'
+    Image.new('RGB', (200, 120), (40, 40, 40)).save(img_path, format='JPEG')
+    # batch 不带 results_dir(默认空串, 模拟单图入库流程)
+    batch_id = db.upsert_batch(name='no-sync-test')
+
+    r = client.post('/api/ingest', json={
+        'sample': 's2',
+        'measures': [{'name': 'Ch', 'value': '210.0', 'unit': 'px', 'pass': 'unknown'}],
+        'status': 'ok',
+        'batch_id': batch_id,
+        'outer': [[10, 10], [110, 10], [110, 50], [10, 50]],
+        'inner': None,
+        'file_path': str(img_path),
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['synced_png'] == '' and body['synced_labels'] == ''
+    # 入库正常
+    assert body['sample_count'] == 1
+
+
+def test_schema_migrates_old_db_adds_batches_results_dir_column(tmp_path):
+    """旧库(没 batches.results_dir 列) → Store() 启动时 ALTER 补上, 不丢数据。"""
+    import sqlite3
+    db_path = tmp_path / 'old_no_results_dir.db'
+    # 手动造一个旧 schema(没 results_dir 列)
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript("""
+        CREATE TABLE batches (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+                             created_at TEXT, source_csv TEXT DEFAULT '',
+                             unit TEXT DEFAULT 'px', note TEXT DEFAULT '');
+        CREATE TABLE samples (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              batch_id INTEGER, no TEXT DEFAULT '', name TEXT,
+                              status TEXT DEFAULT '');
+    """)
+    conn.execute("INSERT INTO batches (name, created_at) VALUES ('old', '2026-01-01')")
+    conn.commit()
+    conn.close()
+
+    # 打开: 应自动 ALTER 加 results_dir
+    db = app.store.Store(db_path)
+    cols = {row[1] for row in db.conn.execute("PRAGMA table_info(batches)")}
+    assert 'results_dir' in cols
+    # 旧行还在, results_dir 默认空串
+    row = db.get_batch(1)
+    assert row['name'] == 'old'
+    assert row['results_dir'] == ''

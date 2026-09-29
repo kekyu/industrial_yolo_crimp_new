@@ -1,0 +1,49 @@
+# -*- coding: utf-8 -*-
+"""AI 报告 + Agent 模块的集中配置。
+
+替代 yolo 项目的 config.py，只保留 AI 相关的部分（路径、LLM 接口）。
+环境变量优先；没有则从同目录的 local.env 读（该文件在 .gitignore 里，不进仓库）。
+"""
+import os
+from pathlib import Path
+
+AI_DIR = Path(__file__).resolve().parent                  # workbench/backend/ai
+BACKEND_DIR = AI_DIR.parent                                # workbench/backend
+WORKBENCH_DIR = BACKEND_DIR.parent                         # workbench
+PROJECT = WORKBENCH_DIR.parent                             # IndustrialYOLO
+
+# 数据目录：SQLite 数据库 + 报告产物落这里
+DATA_DIR = WORKBENCH_DIR / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# 限值文件（示例值，上线前替换）
+LIMITS_PATH = AI_DIR / "limits.json"
+
+# AI 报告产物名
+AI_REPORT_MD = "ai_report.md"
+AI_REPORT_JSON = "ai_report.json"
+
+# 本机私有密钥文件（.gitignore 里）
+LOCAL_ENV_PATH = AI_DIR / "local.env"
+
+
+def _load_local_env(path=LOCAL_ENV_PATH):
+    """把 local.env 读进 os.environ。文件不存在就跳过。"""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+_load_local_env()
+
+# 大模型接口（OpenAI 兼容，DeepSeek）
+LLM_BASE_URL = os.environ.get("CRIMP_LLM_BASE_URL", "https://api.deepseek.com/v1")
+LLM_API_KEY = (os.environ.get("CRIMP_LLM_API_KEY")
+               or os.environ.get("DEEPSEEK_API_KEY", ""))
+LLM_MODEL = os.environ.get("CRIMP_LLM_MODEL", "deepseek-chat")
+LLM_TIMEOUT = float(os.environ.get("CRIMP_LLM_TIMEOUT", "30"))

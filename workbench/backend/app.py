@@ -27,6 +27,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
+from workbench.backend.ai import ai_config, ai_report, metrics
+from workbench.backend.agent import assistant, ingest, store
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
 MODEL_PATH = PROJECT / 'models' / 'best.onnx'
@@ -51,7 +53,11 @@ async def lifespan(app):
         except Exception:
             log.exception('模型加载失败')
             app.state.model = None
+    # AI 问答 + 报告用的 SQLite（建表在 Store.__init__ 里自动完成）
+    app.state.store = store.Store()
+    log.info('AI 数据库就绪: %s', app.state.store.path)
     yield
+    app.state.store.close()
 
 
 app = FastAPI(title='CrimpVision 工作台', lifespan=lifespan)
@@ -132,35 +138,103 @@ _batch_lock = threading.Lock()
 BATCH_CSV_HEADER = ['sample', 'ch_px', 'cw_px', 'aw_deg', 'la_px', 'status']
 
 
-def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz):
+def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
     """逐张 engine.analyze_file: 结果图(ok/partial 为 PNG, 其余为原图)写入输出文件夹,
-    汇总 CSV 一行一图; 单张异常记 status=error 继续, 不中断整批。"""
+    汇总 CSV 一行一图; 单张异常记 status=error 继续, 不中断整批。
+    跑完后自动把所有成功样本一次性 ingest 入库为一个 DB 批次,
+    把返回的 db_batch_id 写进 _BATCHES[batch_id] 供前端"一键生成 AI 文档"。
+    每张图的 outer/inner 点集 + 原图路径也收集进 _BATCHES['samples'],
+    供前端"逐张复核"时按需调出重测——不在内存里存原图 bytes, 按需读文件。"""
     rows = []
+    samples_for_db = []   # [{sample, measures, status}] 留作一次性入库
+    samples_meta = []     # [{sample, file_path, outer, inner, status, measures}]
     for f in files:
         with _batch_lock:
             _BATCHES[batch_id]['current'] = f.name
         try:
-            res = engine.analyze_file(model, f.read_bytes(), f.name, imgsz)
+            file_bytes = f.read_bytes()
+            res = engine.analyze_file(model, file_bytes, f.name, imgsz)
             uri = res['image']
             mime = uri.split(';', 1)[0].rsplit('/', 1)[-1]      # png / jpeg
             ext = 'jpg' if mime == 'jpeg' else mime
             (out_dir / f'{f.stem}.{ext}').write_bytes(
                 base64.b64decode(uri.split(',', 1)[1]))
+            # labels: 成功检测(outer 不为 None)才写 YOLO seg txt 到 out_dir/labels/,
+            # 供回流训练。失败独立 try/except, 不影响 PNG/CSV/入库
+            if res['outer'] is not None:
+                try:
+                    engine.write_yolo_seg_labels(out_dir, f.stem,
+                                                 res['outer'], res['inner'],
+                                                 file_bytes)
+                except Exception:
+                    log.exception('batch %s 写 labels 失败 sample=%s',
+                                  batch_id, f.name)
             m = {x['name']: x for x in res['measures']}
             val = lambda n: '' if (m.get(n) is None or m[n]['value'] is None) else m[n]['value']
             status = 'ok_no_strands' if res['status'] == 'partial' else res['status']
             rows.append([res['sample'], val('Ch'), val('Cw'), val('αw'), val('La'), status])
+            samples_meta.append({
+                'sample': res['sample'], 'file_path': str(f),
+                'outer': res['outer'], 'inner': res['inner'],
+                'status': res['status'], 'measures': res['measures'],
+            })
+            # 收集入库样本（只收成功的，error 不入库）
+            # 多带 outer/inner/file_path, 让 ingest 把点集+原图路径持久化进 db,
+            # 后端重启后还能从 db 捞出来复核改轮廓
+            samples_for_db.append({
+                'sample': res['sample'],
+                'measures': res['measures'],
+                'status': res['status'],
+                'outer': res['outer'],
+                'inner': res['inner'],
+                'file_path': str(f),
+            })
         except Exception:
             log.exception('batch 单图失败: %s', f.name)
             rows.append([f.stem, '', '', '', '', 'error'])
+            samples_meta.append({
+                'sample': f.stem, 'file_path': str(f),
+                'outer': None, 'inner': None,
+                'status': 'error', 'measures': [],
+            })
         with _batch_lock:
             _BATCHES[batch_id]['done'] += 1
     with open(csv_path, 'w', encoding='utf-8-sig', newline='') as fh:
         fh.write(','.join(BATCH_CSV_HEADER) + '\r\n')
         fh.write('\r\n'.join(','.join(str(c) for c in r) for r in rows))
+    # 全部跑完后一次性入库为一个 DB 批次（prune_samples 会按本次列表去重,
+    # 所以必须一次性传全部样本，不能逐张调）
+    # 同时把 out_dir 写进 batches.results_dir, 复核改轮廓保存时按它回写 PNG + labels
+    db_batch_id = None
+    db_error = ''
+    if samples_for_db:
+        try:
+            # from_measures 只产 {sample,status,metrics}; 把 outer/inner/file_path
+            # 注回每条 sample, _ingest_core 会把它们写进 outer_json/inner_json/image_path
+            samples = []
+            for s in samples_for_db:
+                sample = metrics.from_measures(s['measures'], s['sample'],
+                                               status=s['status'])
+                sample['outer'] = s.get('outer')
+                sample['inner'] = s.get('inner')
+                sample['file_path'] = s.get('file_path', '')
+                samples.append(sample)
+            summary = ingest.ingest_from_samples(_store(), samples,
+                                                  batch_name=batch_name,
+                                                  results_dir=str(out_dir))
+            db_batch_id = summary['batch_id']
+            log.info('batch %s 自动入库 %d 样本 → DB 批次 %s (results_dir=%s)',
+                     batch_id, len(samples), db_batch_id, out_dir)
+        except Exception as exc:
+            # 失败要可见：把简短原因回传前端，避免默默留 None 让用户摸不着头脑
+            db_error = '%s: %s' % (type(exc).__name__, exc)
+            log.exception('batch %s 自动入库失败(不影响 CSV/图): %s', batch_id, db_error)
     with _batch_lock:
         _BATCHES[batch_id]['finished'] = True
         _BATCHES[batch_id]['current'] = ''
+        _BATCHES[batch_id]['db_batch_id'] = db_batch_id
+        _BATCHES[batch_id]['db_error'] = db_error
+        _BATCHES[batch_id]['samples'] = samples_meta
 
 
 @app.post('/api/batch')
@@ -181,16 +255,20 @@ def batch_start(payload: dict = Body(...)):
     out_dir.mkdir(exist_ok=True)
     csv_path = out_dir / f'{folder.name}_measure.csv'
     batch_id = uuid.uuid4().hex
+    batch_name = payload.get('batch_name') or f'{folder.name} {time.strftime("%m-%d %H:%M:%S")}'
     with _batch_lock:
         _BATCHES[batch_id] = {
             'batch_id': batch_id, 'folder': str(folder), 'output_dir': str(out_dir),
             'csv_path': str(csv_path), 'total': len(files), 'done': 0,
-            'finished': False, 'current': '',
+            'finished': False, 'current': '', 'batch_name': batch_name,
+            'db_batch_id': None, 'db_error': '', 'samples': [],
         }
     threading.Thread(target=_batch_worker, daemon=True,
-                     args=(batch_id, files, out_dir, csv_path, app.state.model, imgsz)).start()
+                     args=(batch_id, files, out_dir, csv_path,
+                           app.state.model, imgsz, batch_name)).start()
     log.info('batch %s 开始: %s 共 %d 张 → %s', batch_id, folder, len(files), out_dir)
-    return {'batch_id': batch_id, 'total': len(files), 'output_dir': str(out_dir)}
+    return {'batch_id': batch_id, 'total': len(files),
+            'output_dir': str(out_dir), 'batch_name': batch_name}
 
 
 @app.get('/api/batch/{batch_id}')
@@ -200,6 +278,265 @@ def batch_status(batch_id: str):
         if b is None:
             raise HTTPException(404, '批量任务不存在(服务重启后任务状态会清空)')
         return dict(b)
+
+
+@app.get('/api/batch/{batch_id}/sample/{sample_name}')
+def batch_sample_detail(batch_id: str, sample_name: str):
+    """逐张复核时调: 返回某张图的原图 data URI + 当时检出的 outer/inner + measures。
+    前端拿到后灌进 result/editOuter/editInner/origFile, 复用现有轮廓编辑器改,
+    改完走 /api/remeasure 重测, 再走 /api/ingest 把新指标写回该 batch 的同 sample。
+    服务重启后 _BATCHES 清空, 该接口返 404; 持久态复核走 /api/batches/{db_id}/...
+    """
+    with _batch_lock:
+        b = _BATCHES.get(batch_id)
+        if b is None:
+            raise HTTPException(404, '批量任务不存在(服务重启后任务状态会清空)')
+        target = next((s for s in (b.get('samples') or [])
+                       if s['sample'] == sample_name), None)
+        if target is None:
+            raise HTTPException(404, f'批次内找不到样本: {sample_name}')
+        target = dict(target)     # 拷一份出锁, 避免读文件时仍持锁
+    return {
+        'sample': target['sample'],
+        'image': _image_data_uri(target['file_path']),
+        'outer': target['outer'], 'inner': target['inner'],
+        'measures': target['measures'], 'status': target['status'],
+    }
+
+
+# db 指标名 → 工作台显示名, 反查后前端 NAME_TEXT 才能命中
+_DB_NAME_TO_WB = {'CH': 'Ch', 'CWM': 'Cw', 'AW': 'αw', 'LA': 'La'}
+
+
+def _image_data_uri(file_path):
+    """把磁盘上的原图读成 data URI 供前端 <img> 直接显。文件不在了抛 404。"""
+    p = Path(file_path)
+    if not p.is_file():
+        raise HTTPException(404, f'原图文件已移走或删除: {p}')
+    ext = p.suffix.lower().lstrip('.')
+    mime = {'jpg': 'jpeg', 'jpeg': 'jpeg', 'png': 'png',
+            'bmp': 'bmp'}.get(ext, 'jpeg')
+    return ('data:image/%s;base64,' % mime +
+            base64.b64encode(p.read_bytes()).decode('ascii'))
+
+
+@app.get('/api/batches/{batch_id}/samples')
+def db_batch_samples(batch_id: int):
+    """持久态复核: 列出该 DB 批次所有样本(含 outer 是否存在), 供前端复核列表。
+    后端重启后 _BATCHES 没了, 走这个接口从 db 捞, 永久可复核。
+    """
+    db = _store()
+    if db.get_batch(batch_id) is None:
+        raise HTTPException(404, f'批次 {batch_id} 不存在')
+    rows = []
+    for s in db.list_samples(batch_id):
+        rows.append({
+            'sample': s['name'], 'status': s['status'],
+            'outer': s.get('outer'),     # None=无轮廓, 非空=有, 前端据此判可否编辑
+        })
+    return {'batch_id': batch_id, 'samples': rows}
+
+
+@app.get('/api/batches/{batch_id}/sample/{sample_name}')
+def db_batch_sample_detail(batch_id: int, sample_name: str):
+    """持久态复核: 返回某张图的原图 data URI + db 里存的 outer/inner + measures。
+    db 指标名(CH/CWM/...)反查回工作台名(Ch/Cw/...), 让前端 NAME_TEXT/导出 CSV 对得上。
+    """
+    db = _store()
+    sample = db.find_sample(batch_id, sample_name)
+    if sample is None:
+        raise HTTPException(404, f'批次 {batch_id} 内找不到样本: {sample_name}')
+    measures = [{
+        'name': _DB_NAME_TO_WB.get(m['name'], m['name']),
+        'value': m['value'], 'unit': m.get('unit', ''),
+        'pass': m.get('pass', 'unknown'),
+    } for m in sample.get('metrics', [])]
+    return {
+        'sample': sample['name'], 'image': _image_data_uri(sample['image_path']),
+        'outer': sample.get('outer'), 'inner': sample.get('inner'),
+        'measures': measures, 'status': sample.get('status', ''),
+        'file_path': sample.get('image_path', ''),
+    }
+
+
+# ---------------- AI 报告 + 问答 ----------------
+
+
+def _store():
+    return app.state.store
+
+
+@app.post('/api/ingest')
+def ingest_sample(payload: dict = Body(...)):
+    """把一张图的测量结果入库为一个样本（挂到指定或新建的批次下）。
+
+    body: {sample, measures: [{name,value,unit,pass}], status,
+           batch_name?, batch_id?, outer?, inner?, file_path?}
+    outer/inner 是点列表 [[x,y],...]；复核改轮廓后保存时带, 会把新轮廓
+    覆盖写进 db, 下次从 db 复核就能拿到改后的轮廓。
+    返回 {batch_id, batch_name, sample_count}。
+    """
+    sample_name = str(payload.get('sample', '')).strip()
+    if not sample_name:
+        raise HTTPException(400, '缺少 sample 字段')
+    measures = payload.get('measures') or []
+    if not isinstance(measures, list):
+        raise HTTPException(400, 'measures 必须是数组')
+    status = str(payload.get('status', 'ok'))
+    sample = metrics.from_measures(measures, sample_name, status=status)
+    if not sample['metrics']:
+        raise HTTPException(400, '没有可入库的测量指标（全部 value 为空）')
+    # 复核改轮廓后保存时带 outer/inner/file_path, 透传给 _ingest_core 写库
+    sample['outer'] = payload.get('outer')
+    sample['inner'] = payload.get('inner')
+    sample['file_path'] = str(payload.get('file_path') or '')
+
+    batch_name = payload.get('batch_name')
+    batch_id = payload.get('batch_id')
+    db = _store()
+    # 指定了 batch_id 就追加到该批次；否则用 batch_name 建/找批次
+    # 同时取 results_dir: 批量检测入库时写进 db 的批量结果文件夹路径,
+    # 复核改轮廓保存时按它回写磁盘 PNG + labels(无磁盘同步需求时为空串)
+    results_dir = ''
+    if batch_id is not None:
+        row = db.get_batch(int(batch_id))
+        if row is None:
+            raise HTTPException(404, f'批次 {batch_id} 不存在')
+        name = row['name']
+        results_dir = row.get('results_dir') or ''
+        # 没传 file_path 时保留 db 已有的 image_path, 避免复核改轮廓保存
+        # 把原图路径清空导致以后复核读不到图
+        if not sample['file_path']:
+            existing = db.find_sample(int(batch_id), sample_name)
+            if existing and existing.get('image_path'):
+                sample['file_path'] = existing['image_path']
+    else:
+        name = batch_name or time.strftime('%Y-%m-%d %H:%M:%S')
+    # 磁盘同步: 批量结果文件夹还在 + 改了轮廓(outer 是列表) + 原图在
+    # → 重画 PNG + 重写 labels .txt, 让结果文件夹里的图和 labels 跟着复核更新
+    synced_png = ''
+    synced_labels = ''
+    if results_dir and isinstance(sample.get('outer'), list) and sample['file_path']:
+        try:
+            synced_png, synced_labels = engine.sync_review_to_disk(
+                results_dir, sample_name, sample['outer'],
+                sample.get('inner'), sample['file_path'])
+            log.info('复核同步磁盘 sample=%s → png=%s labels=%s',
+                     sample_name, synced_png, synced_labels)
+        except Exception:
+            # 同步失败不阻塞入库, 只记日志(用户 db 还是新的, 盘上还是旧的)
+            log.exception('复核同步磁盘失败 sample=%s', sample_name)
+    summary = ingest.ingest_from_samples(db, [sample], batch_name=name,
+                                          results_dir=results_dir)
+    return {'batch_id': summary['batch_id'], 'batch_name': summary['batch_name'],
+            'sample_count': summary['samples'],
+            'synced_png': synced_png, 'synced_labels': synced_labels}
+
+
+@app.get('/api/batches')
+def list_batches():
+    """列出所有批次（带样本数）。"""
+    db = _store()
+    counts = db.sample_counts()
+    rows = []
+    for b in db.list_batches():
+        rows.append({'id': b['id'], 'name': b['name'], 'created_at': b['created_at'],
+                     'unit': b['unit'], 'sample_count': counts.get(b['id'], 0)})
+    return {'batches': rows}
+
+
+@app.delete('/api/batches/{batch_id}')
+def delete_batch(batch_id: int):
+    """删一个批次：schema 里 samples/metrics/reports 都建了 ON DELETE CASCADE,
+    所以只删 batches 一行,下属样本/指标/报告会跟着消失,不留孤儿数据。
+    """
+    db = _store()
+    affected = db.delete_batch(int(batch_id))
+    if affected == 0:
+        raise HTTPException(404, f'批次 {batch_id} 不存在')
+    log.info('删除批次 %s（含级联样本/指标/报告）', batch_id)
+    return {'deleted': int(batch_id), 'rows': affected}
+
+
+@app.post('/api/report')
+def generate_report(payload: dict = Body(...)):
+    """生成 AI 诊断报告。
+
+    body: {batch_id, use_llm?: true}
+    返回 {markdown, artifact, md_path, json_path}。
+    """
+    batch_id = payload.get('batch_id')
+    if batch_id is None:
+        raise HTTPException(400, '缺少 batch_id')
+    db = _store()
+    row = db.get_batch(int(batch_id))
+    if row is None:
+        raise HTTPException(404, f'批次 {batch_id} 不存在')
+    use_llm = bool(payload.get('use_llm', True))
+    try:
+        from workbench.backend.agent import tools as agent_tools
+        book = agent_tools.Ledger()
+        res = agent_tools.generate_report(db, batch=int(batch_id),
+                                          use_llm=use_llm, book=book)
+        # 工具结果里的数值是占位符 [[#N]]，还原成真值再返回
+        data = agent_tools.resolve(res['data'], book)
+        # 报告入库后从 DB 取最新报告 id 与正文
+        report = db.latest_report(int(batch_id))
+        return {'batch_id': int(batch_id),
+                'report_id': report['id'] if report else None,
+                'llm_used': data.get('用了模型') == '是',
+                'guard_ok': data.get('数字校验') == '通过',
+                'markdown': report['markdown'] if report else ''}
+    except Exception:
+        log.exception('生成报告失败')
+        raise HTTPException(500, '生成报告失败, 请查看后端窗口日志')
+
+
+@app.get('/api/report/{batch_id}')
+def get_report(batch_id: int):
+    """获取某批最近一份诊断报告的 markdown 正文。"""
+    db = _store()
+    report = db.latest_report(batch_id)
+    if report is None:
+        raise HTTPException(404, '该批次还没有诊断报告')
+    return {'batch_id': batch_id, 'report_id': report['id'],
+            'markdown': report['markdown'],
+            'created_at': report['created_at'],
+            'llm_used': report['llm_used'], 'llm_model': report['llm_model'],
+            'guard_ok': report['guard_ok']}
+
+
+@app.post('/api/chat')
+def chat(payload: dict = Body(...)):
+    """AI 问答。
+
+    body: {question, batch_id?, history?: [{role, content}], use_llm?: true}
+    返回 assistant.run 的结果字典（含 answer / tool_calls / ledger 等）。
+    """
+    question = str(payload.get('question', '')).strip()
+    if not question:
+        raise HTTPException(400, '问题不能为空')
+    batch_id = payload.get('batch_id')
+    history = payload.get('history') or []
+    use_llm = bool(payload.get('use_llm', True))
+    db = _store()
+    try:
+        result = assistant.run(db, question, batch=batch_id, history=history,
+                               use_llm=use_llm)
+        # 去掉体积大的 ledger 明细（前端不需要真值对照），只留回答与工具调用
+        slim = {k: v for k, v in result.items() if k != 'ledger'}
+        return slim
+    except Exception:
+        log.exception('问答失败')
+        raise HTTPException(500, '问答失败, 请查看后端窗口日志')
+
+
+@app.get('/api/ai/config')
+def ai_config_info():
+    """AI 配置状态（不返回密钥，只告诉前端有没有配、用什么模型）。"""
+    return {'has_api_key': bool(ai_config.LLM_API_KEY),
+            'model': ai_config.LLM_MODEL,
+            'base_url': ai_config.LLM_BASE_URL}
 
 
 # 前端构建产物托管(开发时用 Vite dev server 不经过这里; 演示时构建一次)

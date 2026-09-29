@@ -107,6 +107,10 @@ function exportCsv() {
 function toggleEdit() {
   if (editing.value) {
     editing.value = false
+    // 复核某批次时(currentBatchId 已选, 比如从 AI 抽屉/批量复核调出的图),
+    // 退出编辑自动把当前轮廓+数值写回该批次, 省得每次还要手动点"保存到批次"。
+    // 没选批次(单张上传分析)时不自动存, 避免误存到错误批次。
+    if (currentBatchId.value) saveToBatch()
     return
   }
   editOuter.value = clone(result.value.outer)
@@ -309,6 +313,222 @@ const batchBusy = ref(false)
 const batchError = ref('')
 let batchTimer = null
 
+// ---- 批量逐张复核 ----
+const reviewOpen = ref(false)            // 复核对话框开关
+const reviewList = ref([])              // 当前批量每张图概览 [{sample, status, ...}]
+const reviewLoading = ref(false)
+const reviewBatchId = ref('')            // 当前复核的 batch_id(内存态用)
+const reviewDbBatchId = ref(null)       // 对应的 DB 批次 id, 改完写回用
+const reviewMode = ref('memory')        // 'memory'=刚跑完的批量; 'db'=从 db 加载的历史批次
+
+// localStorage 存最近一次 batch_id, 刷新页面后用它恢复 batch.value
+// (前提: 后端 cmd 窗口没关, _BATCHES 字典还活着; 否则后端返 404 自动清掉)
+const BATCH_LS_KEY = 'crimpvision.lastBatchId'
+
+async function tryRestoreBatch() {
+  const id = localStorage.getItem(BATCH_LS_KEY)
+  if (!id) return
+  try {
+    const res = await fetch('/api/batch/' + id)
+    if (!res.ok) {
+      // 后端重启或批次状态已清, 清掉 localStorage 不打扰用户
+      localStorage.removeItem(BATCH_LS_KEY)
+      return
+    }
+    const data = await res.json()
+    batch.value = data
+    if (data.finished) {
+      // 已完成的批量, 直接显示完成 alert; 不弹 success 避免每次刷新都弹
+      ElMessage.info('已恢复上次批量任务: ' + (data.batch_name || data.batch_id.slice(0, 8)))
+    } else {
+      // 还在跑批中, 恢复轮询
+      batchBusy.value = true
+      batchTimer = setInterval(pollBatch, 1000)
+    }
+  } catch (e) { /* 忽略, 下次刷新再试 */ }
+}
+
+// ---- AI 报告 + 问答 ----
+const aiDrawer = ref(false)           // 右侧抽屉开关
+const batches = ref([])               // 批次列表
+const currentBatchId = ref(null)      // 当前选中的批次
+const savingBatch = ref(false)
+const batchNameInput = ref('')
+const chatInput = ref('')
+const chatBusy = ref(false)
+const chatMessages = ref([])          // [{role, content}]
+const reportMd = ref('')              // 诊断报告 markdown
+const reportLoading = ref(false)
+const reportDialog = ref(false)
+const aiConfigOk = ref(false)         // 有没有配 API key
+
+async function loadBatches() {
+  try {
+    const res = await fetch('/api/batches')
+    if (res.ok) {
+      const data = await res.json()
+      batches.value = data.batches || []
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+// 删除一个批次（含下属样本/指标/报告，后端级联删除）
+async function deleteBatch(id, name) {
+  try {
+    const res = await fetch('/api/batches/' + id, { method: 'DELETE' })
+    if (!res.ok) {
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('删除失败(' + res.status + ')'))
+    }
+    ElMessage.success('已删除批次：' + name)
+    if (currentBatchId.value === id) currentBatchId.value = null
+    await loadBatches()
+  } catch (e) {
+    ElMessage.error(e.message || '删除批次失败')
+  }
+}
+
+async function loadAiConfig() {
+  try {
+    const res = await fetch('/api/ai/config')
+    if (res.ok) {
+      const data = await res.json()
+      aiConfigOk.value = data.has_api_key
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+// 把当前测量结果存为一个样本（新建或追加到批次）
+async function saveToBatch() {
+  if (!result.value || !result.value.measures.length) {
+    ElMessage.warning('没有可保存的测量结果')
+    return
+  }
+  savingBatch.value = true
+  try {
+    const body = {
+      sample: result.value.sample,
+      measures: result.value.measures,
+      status: result.value.status === 'partial' ? 'ok_no_strands' : result.value.status,
+      // 带上当前轮廓, 复核改轮廓后保存能更新 db 里的 outer_json/inner_json
+      outer: result.value.outer || null,
+      inner: result.value.inner || null,
+    }
+    if (currentBatchId.value) {
+      body.batch_id = currentBatchId.value
+    } else if (batchNameInput.value.trim()) {
+      body.batch_name = batchNameInput.value.trim()
+    }
+    const res = await fetch('/api/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '保存失败')
+    const data = await res.json()
+    currentBatchId.value = data.batch_id
+    ElMessage.success('已保存到批次 ' + data.batch_name + '（样本 ' + data.sample_count + ' 个）')
+    batchNameInput.value = ''
+    await loadBatches()
+  } catch (e) {
+    ElMessage.error(e.message || '保存到批次失败')
+  } finally {
+    savingBatch.value = false
+  }
+}
+
+// 生成诊断报告
+async function generateReport() {
+  if (!currentBatchId.value) {
+    ElMessage.warning('请先选择或创建一个批次')
+    return
+  }
+  reportLoading.value = true
+  try {
+    const res = await fetch('/api/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_id: currentBatchId.value, use_llm: aiConfigOk.value }),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
+    const data = await res.json()
+    reportMd.value = data.markdown || ''
+    reportDialog.value = true
+    ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
+  } catch (e) {
+    ElMessage.error(e.message || '生成报告失败')
+  } finally {
+    reportLoading.value = false
+  }
+}
+
+// 批量检测完成后一键生成 AI 文档（直接用 worker 自动入库的 db_batch_id）
+async function generateBatchReport() {
+  if (!batch.value || !batch.value.db_batch_id) {
+    ElMessage.warning('批次尚未入库,请等批量检测完成或重试')
+    return
+  }
+  reportLoading.value = true
+  try {
+    const res = await fetch('/api/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_id: batch.value.db_batch_id, use_llm: aiConfigOk.value }),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
+    const data = await res.json()
+    reportMd.value = data.markdown || ''
+    reportDialog.value = true
+    ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
+    await loadBatches()
+  } catch (e) {
+    ElMessage.error(e.message || '生成报告失败')
+  } finally {
+    reportLoading.value = false
+  }
+}
+
+// 发送聊天消息
+async function sendChat() {
+  const q = chatInput.value.trim()
+  if (!q) return
+  chatMessages.value.push({ role: 'user', content: q })
+  const history = chatMessages.value.slice(-6)
+  chatInput.value = ''
+  chatBusy.value = true
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: q, batch_id: currentBatchId.value,
+                             history, use_llm: aiConfigOk.value }),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '问答失败')
+    const data = await res.json()
+    chatMessages.value.push({ role: 'assistant', content: data.answer || '(无回答)' })
+  } catch (e) {
+    chatMessages.value.push({ role: 'assistant', content: '问答失败：' + (e.message || '') })
+  } finally {
+    chatBusy.value = false
+  }
+}
+
+function downloadReport() {
+  if (!reportMd.value) return
+  const blob = new Blob([reportMd.value], { type: 'text/markdown;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = 'ai_report.md'
+  a.click()
+  URL.revokeObjectURL(a.href)
+}
+
+onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); tryRestoreBatch() })
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  if (batchTimer) clearInterval(batchTimer)
+})
+
 async function startBatch() {
   const folder = batchFolder.value.trim()
   if (!folder) {
@@ -332,6 +552,7 @@ async function startBatch() {
     }
     const data = await res.json()
     batch.value = { ...data, done: 0, finished: false, current: '' }
+    localStorage.setItem(BATCH_LS_KEY, data.batch_id)   // 刷新页面后用它恢复
     batchTimer = setInterval(pollBatch, 1000)
   } catch (e) {
     batchError.value = e.message || '批量检测失败'
@@ -362,13 +583,98 @@ async function pollBatch() {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
-  if (batchTimer) clearInterval(batchTimer)
-})
+// 打开批量逐张复核对话框: 直接拿 batch.value 里的 samples 列表(后端已带)
+function openBatchReview() {
+  if (!batch.value || !batch.value.finished) {
+    ElMessage.warning('批量检测还没完成,无法复核')
+    return
+  }
+  reviewMode.value = 'memory'
+  reviewBatchId.value = batch.value.batch_id
+  reviewDbBatchId.value = batch.value.db_batch_id || null
+  reviewList.value = batch.value.samples || []
+  reviewOpen.value = true
+}
+
+// 从 AI 抽屉的批次管理列表打开历史批次复核: 走 db 接口加载样本列表,
+// 后端重启后 _BATCHES 没了也能复核。改完保存会写回该 db 批次。
+async function openDbBatchReview(id, name) {
+  reviewMode.value = 'db'
+  reviewBatchId.value = ''
+  reviewDbBatchId.value = id
+  reviewList.value = []
+  reviewLoading.value = true
+  reviewOpen.value = true
+  try {
+    const res = await fetch('/api/batches/' + id + '/samples')
+    if (!res.ok) {
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('加载失败(' + res.status + ')'))
+    }
+    const data = await res.json()
+    reviewList.value = data.samples || []
+    if (!reviewList.value.length) ElMessage.info('该批次没有样本')
+  } catch (e) {
+    ElMessage.error(e.message || '加载历史批次失败')
+  } finally {
+    reviewLoading.value = false
+  }
+}
+
+// 点某张图: 调后端拿到原图 bytes + outer/inner, 灌进 result/editOuter/editInner/origFile,
+// 复用现有编辑器改轮廓 → 重测 → 保存到批次(走 batch_id 模式写回原批次)
+async function pickReviewSample(name) {
+  // memory 模式走 /api/batch/{id}/sample/{name}; db 模式走 /api/batches/{db_id}/sample/{name}
+  const url = reviewMode.value === 'db'
+    ? ('/api/batches/' + reviewDbBatchId.value + '/sample/' + encodeURIComponent(name))
+    : ('/api/batch/' + reviewBatchId.value + '/sample/' + encodeURIComponent(name))
+  if (reviewMode.value === 'memory' && !reviewBatchId.value) return
+  reviewLoading.value = true
+  try {
+    const res = await fetch(url)
+    if (!res.ok) {
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('取图失败(' + res.status + ')'))
+    }
+    const data = await res.json()
+    // 把原图 data URI 转成 File, remeasure 接口需要 UploadFile
+    const blob = await (await fetch(data.image)).blob()
+    const ext = (data.image.split('data:image/')[1] || 'jpeg').split(';')[0]
+    origFile.value = new File([blob], data.sample + '.' + (ext === 'jpeg' ? 'jpg' : ext))
+    // 灌进 result.value, 复用主区已有的轮廓编辑器
+    result.value = {
+      sample: data.sample, image: data.image,
+      measures: data.measures || [], status: data.status,
+      time_cost: { detect_s: 0, measure_s: 0 }, error: null,
+      outer: data.outer, inner: data.inner,
+    }
+    editOuter.value = data.outer ? JSON.parse(JSON.stringify(data.outer)) : null
+    editInner.value = data.inner ? JSON.parse(JSON.stringify(data.inner)) : null
+    editing.value = false
+    lastGood.value = null
+    // 改完点"保存到批次"时自动走 batch_id 模式, 写回这个 DB 批次的同 sample
+    currentBatchId.value = reviewDbBatchId.value
+    batchNameInput.value = ''
+    errorMsg.value = ''
+    reviewOpen.value = false
+    ElMessage.success('已调出 ' + data.sample + ', 点"编辑轮廓"修改后保存到批次')
+  } catch (e) {
+    ElMessage.error(e.message || '调出样本失败')
+  } finally {
+    reviewLoading.value = false
+  }
+}
 
 const pts = p => p.map(pt => pt.join(',')).join(' ')
+
+// 复核列表里 status → el-tag 的 type (ok=success/partial=warning/其他=info)
+function reviewTagType(status) {
+  if (status === 'ok') return 'success'
+  if (status === 'partial') return 'warning'
+  if (status === 'error' || status === 'geometry_error' || status === 'no_detection')
+    return 'danger'
+  return 'info'
+}
 </script>
 
 <template>
@@ -387,6 +693,11 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
             {{ analyzing ? '检测中…' : '上传图片检测' }}
           </el-button>
         </el-upload>
+        <el-button type="success" @click="aiDrawer = true">
+          AI 问答 / 报告
+          <el-tag v-if="aiConfigOk" type="success" size="small" style="margin-left:4px">已配置</el-tag>
+          <el-tag v-else type="info" size="small" style="margin-left:4px">无密钥</el-tag>
+        </el-button>
       </div>
     </header>
 
@@ -467,6 +778,22 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
             </p>
             <el-button type="success" class="export" @click="exportCsv"
                        :disabled="result.measures.length === 0">导出 CSV</el-button>
+            <div class="save-batch">
+              <el-divider content-position="left">存入批次</el-divider>
+              <el-select v-if="batches.length" v-model="currentBatchId" placeholder="选择已有批次"
+                         clearable size="small" class="batch-select"
+                         @change="batchNameInput = ''">
+                <el-option v-for="b in batches" :key="b.id" :label="b.name + ' (' + b.sample_count + '样)'"
+                           :value="b.id" />
+              </el-select>
+              <el-input v-else v-model="batchNameInput" placeholder="或输入新批次名" size="small"
+                        class="batch-name-input" />
+              <el-button type="primary" class="save-btn" :loading="savingBatch"
+                         @click="saveToBatch"
+                         :disabled="result.measures.length === 0">
+                保存到批次
+              </el-button>
+            </div>
           </template>
         </el-card>
         <el-card shadow="never" class="batch-card">
@@ -488,12 +815,127 @@ const pts = p => p.map(pt => pt.join(',')).join(' ')
             </template>
             <p class="batch-path">{{ batch.output_dir }}</p>
             <p class="edit-hint">结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里</p>
+            <el-button v-if="batch.db_batch_id" type="primary" :loading="reportLoading"
+                       class="batch-report-btn" @click="generateBatchReport">
+              一键生成 AI 文档
+            </el-button>
+            <div v-else class="edit-hint" style="color:#e6a23c">
+              批次未入库,无法生成 AI 文档
+              <div v-if="batch.db_error" class="db-error-detail">
+                原因：{{ batch.db_error }}
+              </div>
+            </div>
+            <el-button type="warning" plain class="batch-report-btn"
+                       @click="openBatchReview">
+              逐张复核（改轮廓）
+            </el-button>
           </el-alert>
           <el-alert v-if="batchError" :title="batchError" type="error" show-icon closable
                     @close="batchError = ''" class="batch-err" />
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- AI 问答抽屉 -->
+    <el-drawer v-model="aiDrawer" title="AI 质量问答 & 诊断报告" direction="rtl" size="460px">
+      <div class="ai-panel">
+        <div class="ai-section">
+          <div class="ai-label">当前批次</div>
+          <el-select v-model="currentBatchId" placeholder="选择批次" clearable size="small"
+                     style="width:100%" @change="chatMessages = []">
+            <el-option v-for="b in batches" :key="b.id"
+                       :label="b.name + ' (' + b.sample_count + '样)'" :value="b.id" />
+          </el-select>
+          <el-button type="primary" size="small" class="report-btn"
+                     :loading="reportLoading" @click="generateReport"
+                     :disabled="!currentBatchId">
+            生成诊断报告
+          </el-button>
+        </div>
+
+        <div class="ai-section">
+          <div class="ai-label">
+            批次管理 <span class="batch-count">（{{ batches.length }} 批）</span>
+          </div>
+          <div v-if="!batches.length" class="empty-hint">尚无入库批次</div>
+          <ul v-else class="batch-list">
+            <li v-for="b in batches" :key="b.id" class="batch-item">
+              <div class="batch-item-info">
+                <div class="batch-item-name" :title="b.name">{{ b.name }}</div>
+                <div class="batch-item-meta">{{ b.sample_count }} 样 · {{ b.created_at }}</div>
+              </div>
+              <el-button type="warning" size="small" plain
+                         :disabled="!b.sample_count"
+                         @click="openDbBatchReview(b.id, b.name)">复核</el-button>
+              <el-popconfirm title="确认删除？该批次的样本/指标/报告都会一起删掉，不可恢复"
+                             confirm-button-text="删除" cancel-button-text="取消"
+                             confirm-button-type="danger" width="240"
+                             @confirm="deleteBatch(b.id, b.name)">
+                <template #reference>
+                  <el-button type="danger" size="small" plain>删除</el-button>
+                </template>
+              </el-popconfirm>
+            </li>
+          </ul>
+        </div>
+
+        <el-divider />
+
+        <div class="chat-area">
+          <div v-for="(msg, i) in chatMessages" :key="i"
+               :class="['chat-msg', msg.role]">
+            <div class="chat-bubble">{{ msg.content }}</div>
+          </div>
+          <div v-if="chatBusy" class="chat-msg assistant">
+            <div class="chat-bubble">思考中…</div>
+          </div>
+        </div>
+
+        <div class="chat-input-row">
+          <el-input v-model="chatInput" placeholder="问：这批哪些超标？/ CWM 中位数多少？"
+                    size="large" @keyup.enter="sendChat" :disabled="chatBusy" />
+          <el-button type="primary" size="large" @click="sendChat" :loading="chatBusy">
+            发送
+          </el-button>
+        </div>
+        <p class="ai-hint">
+          数字由程序写入，AI 只做定性分析；无密钥时走关键词查询。
+        </p>
+      </div>
+    </el-drawer>
+
+    <!-- 逐张复核: 列出本批所有图, 点某张调出原图+轮廓到主区编辑 -->
+    <el-dialog v-model="reviewOpen" title="逐张复核 — 点某张调出编辑" width="60%" top="8vh">
+      <template #footer>
+        <el-button @click="reviewOpen = false">关闭</el-button>
+      </template>
+      <div v-if="reviewLoading" class="empty-hint">加载中…</div>
+      <div v-else-if="!reviewList.length" class="empty-hint">
+        本批没有可复核的样本
+      </div>
+      <ul v-else class="review-list">
+        <li v-for="s in reviewList" :key="s.sample"
+            :class="['review-item', { 'review-item-disabled': !s.outer }]"
+            @click="s.outer && pickReviewSample(s.sample)">
+          <span class="review-name" :title="s.sample">{{ s.sample }}</span>
+          <el-tag size="small" :type="reviewTagType(s.status)">{{ s.status }}</el-tag>
+          <span v-if="!s.outer" class="review-hint">无轮廓,不可编辑(改代码前入的旧批次没存图)</span>
+        </li>
+      </ul>
+      <p class="ai-hint">
+        点某张调出原图+轮廓 → 拖动顶点改轮廓(改完会自动重测) → 点"完成编辑"
+        会自动把新轮廓+数值写回这个批次, 不用再手动点保存。
+      </p>
+    </el-dialog>
+
+    <!-- 诊断报告预览 -->
+    <el-dialog v-model="reportDialog" title="压接质量诊断报告" width="70%" top="5vh">
+      <template #footer>
+        <el-button @click="downloadReport">下载 Markdown</el-button>
+        <el-button type="primary" @click="reportDialog = false">关闭</el-button>
+      </template>
+      <pre class="report-md">{{ reportMd }}</pre>
+    </el-dialog>
   </div>
 </template>
 
@@ -535,4 +977,74 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .batch-progress { margin-top: 10px; }
 .batch-ok, .batch-err { margin-top: 10px; }
 .batch-path { color: #e8ecf4; word-break: break-all; margin: 4px 0 0; font-size: 12px; }
+.batch-report-btn { margin-top: 10px; width: 100%; }
+
+/* ---- 存入批次 ---- */
+.save-batch { margin-top: 12px; }
+.batch-select, .batch-name-input { width: 100%; margin-bottom: 8px; }
+.save-btn { width: 100%; }
+
+/* ---- AI 抽屉 ---- */
+.ai-panel { display: flex; flex-direction: column; height: 100%; }
+.ai-label { font-size: 12px; color: #8b93a7; margin-bottom: 6px; }
+.report-btn { width: 100%; margin-top: 8px; }
+.chat-area {
+  flex: 1; overflow-y: auto; padding: 8px 0;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.chat-msg { display: flex; }
+.chat-msg.user { justify-content: flex-end; }
+.chat-msg.assistant { justify-content: flex-start; }
+.chat-bubble {
+  max-width: 85%; padding: 8px 12px; border-radius: 10px;
+  font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+}
+.chat-msg.user .chat-bubble { background: #409eff; color: #fff; }
+.chat-msg.assistant .chat-bubble { background: #f0f2f5; color: #303133; }
+.chat-input-row { display: flex; gap: 8px; margin-top: 12px; }
+.ai-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
+.batch-count { color: #8b93a7; font-weight: normal; margin-left: 4px; }
+.empty-hint { color: #8b93a7; font-size: 12px; padding: 8px 0; }
+.batch-list {
+  list-style: none; padding: 0; margin: 8px 0 0;
+  max-height: 280px; overflow-y: auto;
+}
+.batch-item {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.batch-item-info { flex: 1; min-width: 0; margin-right: 8px; }
+.batch-item-name {
+  color: #e8ecf4; font-size: 13px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.batch-item-meta { color: #8b93a7; font-size: 11px; margin-top: 2px; }
+.db-error-detail {
+  color: #909399; font-size: 12px; margin-top: 4px;
+  word-break: break-all;
+}
+.review-list {
+  list-style: none; padding: 0; margin: 0;
+  max-height: 50vh; overflow-y: auto;
+}
+.review-item {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+}
+.review-item:hover { background: rgba(255, 255, 255, 0.04); }
+.review-item-disabled { cursor: not-allowed; opacity: 0.5; }
+.review-item-disabled:hover { background: transparent; }
+.review-name {
+  color: #e8ecf4; font-size: 13px; flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.review-hint { color: #8b93a7; font-size: 11px; }
+
+/* ---- 报告预览 ---- */
+.report-md {
+  background: #fafafa; padding: 16px; border-radius: 6px;
+  max-height: 70vh; overflow: auto; font-family: monospace; font-size: 13px;
+  white-space: pre-wrap; word-break: break-word; line-height: 1.6;
+}
 </style>

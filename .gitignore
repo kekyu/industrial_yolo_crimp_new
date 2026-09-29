@@ -15,3 +15,7 @@ venv/
 # 前端依赖与构建产物
 workbench/frontend/node_modules/
 workbench/frontend/dist/
+
+# AI 模块本地密钥与数据（不进仓库）
+workbench/backend/ai/local.env
+workbench/data/

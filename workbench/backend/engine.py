@@ -29,6 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -128,8 +129,14 @@ def _measure_draw(outer, inner, file_bytes, filename):
     无内轮廓走 _measures_without_inner; 坏轮廓抛 geometry.GeometryError,
     由调用方转 geometry_error 状态。"""
     t1 = time.perf_counter()
-    measures = (measure_all(outer, inner) if inner is not None
-                else _measures_without_inner(outer))
+    try:
+        measures = (measure_all(outer, inner) if inner is not None
+                    else _measures_without_inner(outer))
+    except cv2.error as exc:
+        # 自交/退化多边形(编辑时把点拖过另一条边)会让 OpenCV 凸包/缺陷计算
+        # 抛 cv2.error —— 同样是"轮廓无效", 转成领域级 GeometryError,
+        # 让 analyze/remeasure 返回 geometry_error 而不是 500
+        raise geometry.GeometryError('degenerate_hull') from exc
 
     # 画图: 原图 bytes 落临时文件, draw_one 输出 PNG 后读回, 临时目录立即删除
     tmp = Path(tempfile.mkdtemp(prefix='cwbench_'))
@@ -216,3 +223,67 @@ def remeasure(outer, inner, file_bytes, filename):
             'error': None,
             'outer': outer.tolist(),
             'inner': inner.tolist() if inner is not None else None}
+
+
+# ---- YOLO seg labels 导出/同步(供回流训练) ----
+# 与 predict_yolo11_seg.py 的 export_yolo_seg 输出格式一致, 可直接并入训练集 labels/。
+# class 映射: 1 = crimp border (外轮廓), 0 = copper strands (内轮廓)。
+
+def _write_yolo_seg_file(path, outer, inner, w, h):
+    """写一份 YOLO seg txt: 每行 cls x1 y1 x2 y2 ... xn yn,
+    坐标按 (w, h) 归一化到 0-1, 6 位小数。outer(class 1)在前, inner(class 0)在后;
+    inner 为 None / 空时只写 outer 行。"""
+    lines = []
+    if outer:
+        norm = []
+        for x, y in outer:
+            norm += [f'{float(x) / w:.6f}', f'{float(y) / h:.6f}']
+        lines.append('1 ' + ' '.join(norm))
+    if inner:
+        norm = []
+        for x, y in inner:
+            norm += [f'{float(x) / w:.6f}', f'{float(y) / h:.6f}']
+        lines.append('0 ' + ' '.join(norm))
+    Path(path).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def write_yolo_seg_labels(out_dir, stem, outer, inner, image_bytes):
+    """批量检测单张跑完后调: 把 outer/inner 点集落成 {out_dir}/labels/{stem}.txt。
+    image_bytes 用于读原图宽高做归一化(PIL)。无 outer 时不写文件(由调用方判断)。"""
+    with Image.open(io.BytesIO(image_bytes)) as im:
+        w, h = im.size
+    labels_dir = Path(out_dir) / 'labels'
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    _write_yolo_seg_file(labels_dir / f'{stem}.txt', outer, inner, w, h)
+
+
+def sync_review_to_disk(results_dir, sample_name, outer, inner, file_path):
+    """复核改轮廓保存时调: 重画 PNG + 重写 labels .txt 到批量结果文件夹。
+
+    PNG: 用新 outer/inner 在原图上重画(engine.remeasure → data URI → 解码写盘,
+    覆盖批量跑时写入的那张)。
+    labels: YOLO seg txt(outer=1, inner=0, 归一化, 6 位小数)。
+    返回 (png_path, labels_path); remeasure 失败(非 ok/partial)抛 RuntimeError,
+    由调用方兜底(不入库也不改盘上的图)。
+    """
+    outer_poly = np.asarray(outer, dtype=float)
+    inner_poly = (np.asarray(inner, dtype=float) if inner else None)
+    file_bytes = Path(file_path).read_bytes()
+    res = remeasure(outer_poly, inner_poly, file_bytes, Path(file_path).name)
+    if res['status'] not in ('ok', 'partial'):
+        raise RuntimeError(
+            f"remeasure 状态={res['status']}, 未同步磁盘 sample={sample_name}")
+    # PNG: data URI 解码写盘(覆盖旧文件)
+    uri = res['image']
+    mime = uri.split(';', 1)[0].rsplit('/', 1)[-1]
+    ext = 'jpg' if mime == 'jpeg' else mime
+    png_path = Path(results_dir) / f'{sample_name}.{ext}'
+    png_path.write_bytes(base64.b64decode(uri.split(',', 1)[1]))
+    # labels: 用新 outer/inner 重写(归一化坐标)
+    with Image.open(io.BytesIO(file_bytes)) as im:
+        w, h = im.size
+    labels_dir = Path(results_dir) / 'labels'
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    labels_path = labels_dir / f'{sample_name}.txt'
+    _write_yolo_seg_file(labels_path, outer, inner, w, h)
+    return str(png_path), str(labels_path)
