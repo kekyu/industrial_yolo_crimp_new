@@ -106,7 +106,8 @@ def _measures_json(measures):
 
 
 def _measures_without_inner(outer):
-    """无内轮廓(copper strands 未检出)时的降级测量: Ch/Cw 照常, αw/La 为 None。
+    """无内轮廓(copper strands 未检出)时的降级测量: Ch/Cw 照常(像素, 无 BT 标定),
+    αw/La/Bt 为 None。
 
     measure_all 内部的 calculate_aw 只接受点集、不接受 inner=None, 故这条分支
     不经过 measure_all; 数值口径与 measure_run._measure 的"只检出边框"分支一致
@@ -121,17 +122,37 @@ def _measures_without_inner(outer):
          'line': r.rect.cwm_line, 'pass': None},
         {'name': 'αw', 'value': None, 'unit': 'deg', 'line': None, 'pass': None},
         {'name': 'La', 'value': None, 'unit': 'px', 'line': None, 'pass': None},
+        {'name': 'Bt', 'value': None, 'unit': 'mm', 'line': None, 'pass': None,
+         'bt_px': None, 'mm_per_pixel': None, 'base_mm': None,
+         'error': 'no_inner_contour'},
     ]
 
 
-def _measure_draw(outer, inner, file_bytes, filename):
+def _calibration_of(measures):
+    """从 measures 的 Bt 行提取本图标定信息; 未标定(Bt 无 mm_per_pixel)返回 None。
+    每张图独立: mm_per_pixel = base_mm / bt_px, 只对当张结果负责。"""
+    bt = next((m for m in measures if m.get('name') == 'Bt'), None)
+    if not bt or bt.get('mm_per_pixel') is None:
+        return None
+    return {'bt_px': bt.get('bt_px'),
+            'mm_per_pixel': bt.get('mm_per_pixel'),
+            'base_mm': bt.get('base_mm')}
+
+
+def _measure_draw(outer, inner, file_bytes, filename, base_thickness_mm=None):
     """测量 + 画图共享尾部: 返回 (image_data_uri, measures, measure_s)。
     无内轮廓走 _measures_without_inner; 坏轮廓抛 geometry.GeometryError,
-    由调用方转 geometry_error 状态。"""
+    由调用方转 geometry_error 状态。
+    base_thickness_mm 非空时传给 BT 逐图标定（按型号 Rule Card 的基材厚度，
+    不传则 measure_all 默认 0.20mm）。"""
     t1 = time.perf_counter()
     try:
-        measures = (measure_all(outer, inner) if inner is not None
-                    else _measures_without_inner(outer))
+        if inner is not None:
+            kw = {} if base_thickness_mm is None else {
+                'base_thickness_mm': base_thickness_mm}
+            measures = measure_all(outer, inner, **kw)
+        else:
+            measures = _measures_without_inner(outer)
     except cv2.error as exc:
         # 自交/退化多边形(编辑时把点拖过另一条边)会让 OpenCV 凸包/缺陷计算
         # 抛 cv2.error —— 同样是"轮廓无效", 转成领域级 GeometryError,
@@ -154,8 +175,12 @@ def _measure_draw(outer, inner, file_bytes, filename):
     return _image_data_uri(png_bytes), measures, time.perf_counter() - t1
 
 
-def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
+def analyze_file(model, file_bytes, filename, imgsz, conf=CONF,
+                 base_thickness_mm=None):
     """一条龙: 推理 → 测量 → 画线 → 组装结果 dict。
+
+    base_thickness_mm: 该型号 Rule Card 上的基材厚度标称值(mm), 非空时
+    本批每张图按它反算 mm_per_pixel; None = measure_all 默认 0.20mm。
 
     返回:
         {
@@ -163,6 +188,7 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
           'sample': 文件名去扩展名,
           'image':  data URI(PNG 结果图; no_detection / geometry_error 时为原图),
           'measures': [{name, value, unit, line, pass}, ...] 或 [],
+          'calibration': {bt_px, mm_per_pixel, base_mm} 或 None(本图未能 BT 标定),
           'time_cost': {'detect_s': float, 'measure_s': float},
           'error':   str(仅 geometry_error 有),
           'outer'/'inner': 检出轮廓点列表(前端编辑用; 无时为 None)
@@ -177,15 +203,18 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
     if outer is None:
         return {'status': 'no_detection', 'sample': Path(filename).stem,
                 'image': _image_data_uri(file_bytes), 'measures': [],
+                'calibration': None,
                 'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
                 'error': None, 'outer': None, 'inner': None}
 
     try:
         image_uri, measures, measure_s = _measure_draw(outer, inner,
-                                                       file_bytes, filename)
+                                                       file_bytes, filename,
+                                                       base_thickness_mm=base_thickness_mm)
     except geometry.GeometryError as exc:
         return {'status': 'geometry_error', 'sample': Path(filename).stem,
                 'image': _image_data_uri(file_bytes), 'measures': [],
+                'calibration': None,
                 'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
                 'error': exc.status, 'outer': None, 'inner': None}
 
@@ -193,6 +222,7 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
     return {'status': status, 'sample': Path(filename).stem,
             'image': image_uri,
             'measures': _measures_json(measures),
+            'calibration': _calibration_of(measures),
             'time_cost': {'detect_s': round(detect_s, 2),
                           'measure_s': round(measure_s, 2)},
             'error': None,
@@ -200,18 +230,51 @@ def analyze_file(model, file_bytes, filename, imgsz, conf=CONF):
             'inner': inner.tolist() if inner is not None else None}
 
 
-def remeasure(outer, inner, file_bytes, filename):
+def remeasure(outer, inner, file_bytes, filename, base_thickness_mm=None):
     """编辑后重测: 纯几何+画图, 无推理。返回与 analyze_file 同构的 dict
     (time_cost.detect_s 恒 0.0), 前端复用同一响应形状做实时刷新。
 
     outer/inner: (N,2) np.ndarray; inner 可为 None(仅外轮廓可编辑)。
+    base_thickness_mm: 型号 Rule Card 的基材厚度(mm), None = 默认 0.20mm。
     """
     try:
         image_uri, measures, measure_s = _measure_draw(outer, inner,
-                                                       file_bytes, filename)
+                                                       file_bytes, filename,
+                                                       base_thickness_mm=base_thickness_mm)
     except geometry.GeometryError as exc:
         return {'status': 'geometry_error', 'sample': Path(filename).stem,
                 'image': _image_data_uri(file_bytes), 'measures': [],
+                'calibration': None,
+                'time_cost': {'detect_s': round(detect_s, 2), 'measure_s': 0.0},
+                'error': exc.status, 'outer': None, 'inner': None}
+
+    status = 'partial' if inner is None else 'ok'
+    return {'status': status, 'sample': Path(filename).stem,
+            'image': image_uri,
+            'measures': _measures_json(measures),
+            'calibration': _calibration_of(measures),
+            'time_cost': {'detect_s': round(detect_s, 2),
+                          'measure_s': round(measure_s, 2)},
+            'error': None,
+            'outer': outer.tolist(),
+            'inner': inner.tolist() if inner is not None else None}
+
+
+def remeasure(outer, inner, file_bytes, filename, base_thickness_mm=None):
+    """编辑后重测: 纯几何+画图, 无推理。返回与 analyze_file 同构的 dict
+    (time_cost.detect_s 恒 0.0), 前端复用同一响应形状做实时刷新。
+
+    outer/inner: (N,2) np.ndarray; inner 可为 None(仅外轮廓可编辑)。
+    base_thickness_mm: 型号 Rule Card 的基材厚度(mm), None = 默认 0.20mm。
+    """
+    try:
+        image_uri, measures, measure_s = _measure_draw(outer, inner,
+                                                       file_bytes, filename,
+                                                       base_thickness_mm=base_thickness_mm)
+    except geometry.GeometryError as exc:
+        return {'status': 'geometry_error', 'sample': Path(filename).stem,
+                'image': _image_data_uri(file_bytes), 'measures': [],
+                'calibration': None,
                 'time_cost': {'detect_s': 0.0, 'measure_s': 0.0},
                 'error': exc.status, 'outer': None, 'inner': None}
 
@@ -219,6 +282,7 @@ def remeasure(outer, inner, file_bytes, filename):
     return {'status': status, 'sample': Path(filename).stem,
             'image': image_uri,
             'measures': _measures_json(measures),
+            'calibration': _calibration_of(measures),
             'time_cost': {'detect_s': 0.0, 'measure_s': round(measure_s, 2)},
             'error': None,
             'outer': outer.tolist(),

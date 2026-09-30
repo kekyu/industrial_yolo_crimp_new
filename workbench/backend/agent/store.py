@@ -86,11 +86,15 @@ class Store:
                 self.conn.execute(
                     "ALTER TABLE samples ADD COLUMN inner_json TEXT DEFAULT ''")
             # 同理给 batches 补 results_dir(批量结果文件夹路径, 复核回写用)
+            # 和 article(端子型号, 按型号选限值判定用)
             bcols = {row["name"] for row in self.conn.execute(
                 "PRAGMA table_info(batches)")}
             if "results_dir" not in bcols:
                 self.conn.execute(
                     "ALTER TABLE batches ADD COLUMN results_dir TEXT DEFAULT ''")
+            if "article" not in bcols:
+                self.conn.execute(
+                    "ALTER TABLE batches ADD COLUMN article TEXT DEFAULT ''")
             self.conn.commit()
 
     def close(self):
@@ -99,12 +103,13 @@ class Store:
     # ---------- 批次 ----------
 
     def upsert_batch(self, name, created_at=None, source_csv="", unit="px",
-                     limits_id=None, note="", results_dir=""):
+                     limits_id=None, note="", results_dir="", article=""):
         """按名字建批次。已存在就更新，返回同一个 id（重复导入不会翻倍）。
 
         results_dir 是批量检测结果文件夹路径; 复核改轮廓保存时按它找回写位置
         (重画 PNG + 重写 labels .txt)。空串表示无磁盘同步需求(单图入库 / CSV 入库)。
         重复 ingest 同名批次时 results_dir 会被覆盖为最新值, 避免旧路径失效。
+        article 是端子型号(限值按型号匹配); 空串不清空已有值。
         """
         created_at = created_at or _now()
         with self._lock:
@@ -119,12 +124,16 @@ class Store:
                 if limits_id is not None:
                     self.conn.execute("UPDATE batches SET limits_id=? WHERE id=?",
                                       (limits_id, batch_id))
+                if article:
+                    self.conn.execute(
+                        "UPDATE batches SET article=? WHERE id=?",
+                        (article, batch_id))
             else:
                 cursor = self.conn.execute(
                     "INSERT INTO batches (name, created_at, source_csv, unit,"
-                    " limits_id, note, results_dir) VALUES (?,?,?,?,?,?,?)",
+                    " limits_id, note, results_dir, article) VALUES (?,?,?,?,?,?,?,?)",
                     (name, created_at, source_csv, unit, limits_id, note,
-                     results_dir))
+                     results_dir, article))
                 batch_id = cursor.lastrowid
             self.conn.commit()
         return batch_id
@@ -133,6 +142,13 @@ class Store:
         with self._lock:
             self.conn.execute("UPDATE batches SET limits_id=? WHERE id=?",
                               (limits_id, batch_id))
+            self.conn.commit()
+
+    def update_batch_unit(self, batch_id, unit):
+        """只改批次单位（重标定 px→mm 用），不动 created_at/limits 等其它列。"""
+        with self._lock:
+            self.conn.execute("UPDATE batches SET unit=? WHERE id=?",
+                              (unit, batch_id))
             self.conn.commit()
 
     def get_batch(self, batch_id):

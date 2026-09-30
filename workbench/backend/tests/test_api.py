@@ -103,7 +103,10 @@ def test_analyze_ok_with_fake_model():
     assert r.status_code == 200
     body = r.json()
     assert body['status'] == 'ok'
-    assert [m['name'] for m in body['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert [m['name'] for m in body['measures']] == ['Ch', 'Cw', 'αw', 'La', 'Bt']
+    assert body['calibration'] == {'bt_px': 10.0, 'mm_per_pixel': 0.02,
+                                   'base_mm': 0.2}
+    assert body['measures'][0]['unit'] == 'mm'
     assert body['image'].startswith('data:image/png;base64,')
 
 
@@ -124,7 +127,8 @@ def test_remeasure_ok_without_model():
     assert r.status_code == 200
     body = r.json()
     assert body['status'] == 'ok'
-    assert [m['name'] for m in body['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert [m['name'] for m in body['measures']] == ['Ch', 'Cw', 'αw', 'La', 'Bt']
+    assert body['calibration']['mm_per_pixel'] == 0.02
     assert body['image'].startswith('data:image/png;base64,')
     assert body['outer'] == [[10.0, 10.0], [110.0, 10.0], [110.0, 50.0], [10.0, 50.0]]
 
@@ -220,8 +224,13 @@ def test_batch_ok_writes_images_and_csv(tmp_path):
     csv_path = next(out.glob('*_measure.csv'))
     # 注意 read_text 会做通用换行转换(CRLF→LF), 用 splitlines() 拆行
     lines = csv_path.read_text(encoding='utf-8-sig').strip().splitlines()
-    assert lines[0].startswith('sample,ch_px,cw_px,aw_deg,la_px,status')
+    assert lines[0].startswith(
+        'sample,ch_mm,cw_mm,aw_deg,la_mm,bt_mm,bt_px,mm_per_pixel,status')
     assert len(lines) == 3 and lines[1].startswith('a,') and lines[2].startswith('b,')
+    # 合成夹具: BT=10px→0.02mm/px; Ch=40px→0.8, Cw=100px→2.0, Bt=0.2;
+    # 矩形无 V 槽 → αw/La 为空
+    assert lines[1] == 'a,0.8,2.0,,,0.2,10.0,0.02,ok'
+    assert lines[2] == 'b,0.8,2.0,,,0.2,10.0,0.02,ok'
     # labels: 每张图一份 YOLO seg txt, 落 out/labels/{stem}.txt
     # class 1 = crimp border (外), 0 = copper strands (内); 坐标归一化到 0-1
     labels_dir = out / 'labels'
@@ -536,3 +545,98 @@ def test_schema_migrates_old_db_adds_batches_results_dir_column(tmp_path):
     row = db.get_batch(1)
     assert row['name'] == 'old'
     assert row['results_dir'] == ''
+
+
+# ---- 重标定: px 老批次 → mm ----
+
+def test_recalibrate_404_when_batch_not_exists(tmp_path):
+    _seed_store(tmp_path)
+    r = client.post('/api/batches/99999/recalibrate')
+    assert r.status_code == 404
+
+
+def test_recalibrate_px_batch_to_mm(tmp_path):
+    """px 老批次(带 outer/inner) → 重测 + BT 逐图标定 → 指标与批次单位变 mm。"""
+    import json
+    db = _seed_store(tmp_path)
+    # 合成矩形夹具: 外 100x40@(10,10), 内 50x20@(35,20) → BT=10px → 0.02mm/px
+    outer = [[10, 10], [110, 10], [110, 50], [10, 50]]
+    inner = [[35, 20], [85, 20], [85, 40], [35, 40]]
+    batch_id = db.upsert_batch(name='old-px', unit='px')
+    sid = db.upsert_sample(batch_id, name='s1', status='ok',
+                           outer_json=json.dumps(outer),
+                           inner_json=json.dumps(inner))
+    db.replace_metrics(sid, [
+        {'name': 'CH', 'value': '40.0', 'unit': 'px', 'pass': 'unknown'},
+        {'name': 'CWM', 'value': '100.0', 'unit': 'px', 'pass': 'unknown'}])
+
+    r = client.post('/api/batches/%d/recalibrate' % batch_id)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['unit'] == 'mm' and body['recalibrated'] == 1
+    assert body['skipped'] == []
+    assert db.get_batch(batch_id)['unit'] == 'mm'
+    got = {m['name']: m for m in db.find_sample(batch_id, 's1')['metrics']}
+    assert got['CH']['value'] == '0.8' and got['CH']['unit'] == 'mm'
+    assert got['CWM']['value'] == '2.0' and got['CWM']['unit'] == 'mm'
+    assert got['BT']['value'] == '0.2' and got['BT']['unit'] == 'mm'
+
+
+def test_recalibrate_skips_samples_without_contours(tmp_path):
+    """样本没存轮廓 → 跳过保持原值; 整批都无轮廓时 unit 不变。"""
+    db = _seed_store(tmp_path)
+    batch_id = _seed_batch_with_samples(db)      # 无轮廓的 px 批次
+    r = client.post('/api/batches/%d/recalibrate' % batch_id)
+    assert r.status_code == 200
+    body = r.json()
+    assert body['recalibrated'] == 0 and body['unit'] == 'px'
+    assert len(body['skipped']) == 2
+    assert db.get_batch(batch_id)['unit'] == 'px'
+
+
+# ---- 支撑角硬规则: αw > 30° 判不合格(与限值文件无关, 始终生效) ----
+
+def _aw_samples(deg):
+    return [{'sample': 's1', 'status': 'ok', 'metrics': [
+        {'name': 'AW', 'value': str(deg), 'unit': 'deg', 'pass': 'unknown'},
+        {'name': 'CH', 'value': '0.8', 'unit': 'mm', 'pass': 'unknown'}]}]
+
+
+def test_aw_rule_fails_above_30_even_on_unit_mismatch():
+    """限值 px vs 批次 mm 单位错配 → 长度项不判, 但 αw>30° 仍判 Fail。"""
+    from workbench.backend.ai import metrics as ai_metrics
+    samples = _aw_samples(35.5)
+    limits = ai_metrics.load_limits(app.ai_config.LIMITS_PATH)   # px 示例限值
+    info = ai_metrics.apply_limits(samples, limits, 'mm')
+    assert info['applied'] is False and info['reason'] == 'unit_mismatch'
+    aw = samples[0]['metrics'][0]
+    assert aw['pass'] == 'fail' and aw['rule'] == 'aw_gt_30'
+    assert aw['limit'] == 30.0 and aw['kind'] == 'upper' and aw['dev'] == 5.5
+    assert samples[0]['metrics'][1]['pass'] == 'unknown'         # 长度项不判
+    assert info['aw_rule'] == {'threshold': 30.0, 'failed': 1}
+
+
+def test_aw_rule_passes_at_or_below_30():
+    """边界值 30° 算合格; 合格项也带上限值 30° 供展示。"""
+    from workbench.backend.ai import metrics as ai_metrics
+    samples = _aw_samples(30.0)
+    info = ai_metrics.apply_limits(samples, None, 'mm')
+    aw = samples[0]['metrics'][0]
+    assert aw['pass'] == 'pass' and aw['limit'] == 30.0
+    assert info['aw_rule']['failed'] == 0
+
+
+def test_report_lists_aw_rule_failure_on_mm_batch(tmp_path):
+    """mm 批次(限值单位错配)的 AI 报告: αw>30° 进超标项, 长度项显示未判定。"""
+    from workbench.backend.ai import ai_report
+    samples = [{'sample': 's1', 'status': 'ok', 'metrics': [
+        {'name': 'CH', 'value': '0.839', 'unit': 'mm', 'pass': 'unknown'},
+        {'name': 'AW', 'value': '35.5', 'unit': 'deg', 'pass': 'unknown'}]}]
+    res = ai_report.run_from_samples(samples, out_dir=str(tmp_path),
+                                     use_llm=False, source='t')
+    md = res['artifact']['markdown']
+    assert '判定单位：mm' in md
+    assert '支撑角' in md                       # 结论里的规则说明行
+    assert '上限 30.00 deg' in md               # 超标项的限值回显
+    assert '| AW | 35.5 | deg | Fail |' in md   # 表格判定列
+    assert '| CH | 0.839 | mm | 未判定 |' in md

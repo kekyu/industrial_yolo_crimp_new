@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
-from workbench.backend.ai import ai_config, ai_report, metrics
+from workbench.backend.ai import ai_config, ai_report, llm, metrics, rulecard
 from workbench.backend.agent import assistant, ingest, store
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
@@ -135,16 +135,29 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...), inner: str =
 
 _BATCHES = {}            # batch_id -> {total, done, finished, current, output_dir, csv_path, ...}
 _batch_lock = threading.Lock()
-BATCH_CSV_HEADER = ['sample', 'ch_px', 'cw_px', 'aw_deg', 'la_px', 'status']
+# 长度项按每张图独立的 BT(base thickness=0.20mm)标定输出 mm;
+# bt_px/mm_per_pixel 留痕, 标定失败(如无内轮廓)时 mm 列留空、只保留 status。
+BATCH_CSV_HEADER = ['sample', 'ch_mm', 'cw_mm', 'aw_deg', 'la_mm',
+                    'bt_mm', 'bt_px', 'mm_per_pixel', 'status']
 
 
-def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
+def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
+                  article=''):
     """逐张 engine.analyze_file: 结果图(ok/partial 为 PNG, 其余为原图)写入输出文件夹,
     汇总 CSV 一行一图; 单张异常记 status=error 继续, 不中断整批。
     跑完后自动把所有成功样本一次性 ingest 入库为一个 DB 批次,
     把返回的 db_batch_id 写进 _BATCHES[batch_id] 供前端"一键生成 AI 文档"。
     每张图的 outer/inner 点集 + 原图路径也收集进 _BATCHES['samples'],
-    供前端"逐张复核"时按需调出重测——不在内存里存原图 bytes, 按需读文件。"""
+    供前端"逐张复核"时按需调出重测——不在内存里存原图 bytes, 按需读文件。
+    article 非空时判定用该型号的限值文件(limits_<型号>.json), 否则用全局限值。
+    """
+    limits_path = rulecard.limits_file_for(article) or ai_config.LIMITS_PATH
+    # 型号卡片上的基材厚度(若有) → 本批每张图 BT 标定锚点; 缺省 0.20mm
+    base_mm = None
+    try:
+        base_mm = (metrics.load_limits(limits_path) or {}).get('base_thickness_mm')
+    except Exception:
+        log.warning('读取 base_thickness_mm 失败, 用默认 0.20mm: %s', limits_path)
     rows = []
     samples_for_db = []   # [{sample, measures, status}] 留作一次性入库
     samples_meta = []     # [{sample, file_path, outer, inner, status, measures}]
@@ -153,7 +166,8 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
             _BATCHES[batch_id]['current'] = f.name
         try:
             file_bytes = f.read_bytes()
-            res = engine.analyze_file(model, file_bytes, f.name, imgsz)
+            res = engine.analyze_file(model, file_bytes, f.name, imgsz,
+                                      base_thickness_mm=base_mm)
             uri = res['image']
             mime = uri.split(';', 1)[0].rsplit('/', 1)[-1]      # png / jpeg
             ext = 'jpg' if mime == 'jpeg' else mime
@@ -170,9 +184,18 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
                     log.exception('batch %s 写 labels 失败 sample=%s',
                                   batch_id, f.name)
             m = {x['name']: x for x in res['measures']}
+            cal = res.get('calibration')
             val = lambda n: '' if (m.get(n) is None or m[n]['value'] is None) else m[n]['value']
+            # 长度列只在本图 BT 标定成功(单位 mm)时填, 标定降级像素时留空,
+            # 避免把 px 数字写进 mm 列表头; αw 是角度不受影响。
+            mm_val = lambda n: (m[n]['value'] if cal and m.get(n) is not None
+                                and m[n].get('unit') == 'mm'
+                                and m[n]['value'] is not None else '')
             status = 'ok_no_strands' if res['status'] == 'partial' else res['status']
-            rows.append([res['sample'], val('Ch'), val('Cw'), val('αw'), val('La'), status])
+            rows.append([res['sample'], mm_val('Ch'), mm_val('Cw'), val('αw'),
+                         mm_val('La'), mm_val('Bt'),
+                         cal['bt_px'] if cal else '',
+                         cal['mm_per_pixel'] if cal else '', status])
             samples_meta.append({
                 'sample': res['sample'], 'file_path': str(f),
                 'outer': res['outer'], 'inner': res['inner'],
@@ -191,7 +214,7 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
             })
         except Exception:
             log.exception('batch 单图失败: %s', f.name)
-            rows.append([f.stem, '', '', '', '', 'error'])
+            rows.append([f.stem, '', '', '', '', '', '', '', 'error'])
             samples_meta.append({
                 'sample': f.stem, 'file_path': str(f),
                 'outer': None, 'inner': None,
@@ -221,7 +244,9 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
                 samples.append(sample)
             summary = ingest.ingest_from_samples(_store(), samples,
                                                   batch_name=batch_name,
-                                                  results_dir=str(out_dir))
+                                                  limits_path=limits_path,
+                                                  results_dir=str(out_dir),
+                                                  article=article)
             db_batch_id = summary['batch_id']
             log.info('batch %s 自动入库 %d 样本 → DB 批次 %s (results_dir=%s)',
                      batch_id, len(samples), db_batch_id, out_dir)
@@ -235,6 +260,50 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name):
         _BATCHES[batch_id]['db_batch_id'] = db_batch_id
         _BATCHES[batch_id]['db_error'] = db_error
         _BATCHES[batch_id]['samples'] = samples_meta
+
+
+# ---- 规格书 Rule Card（B3 → A3）: 上传规格书图片 → Qwen 提取 → 卡 + 限值 ----
+
+def _rulecard_http_status(reason):
+    """RulecardError/LLMError 原因码 → HTTP 状态。"""
+    if reason == 'no_api_key':
+        return 503
+    if reason.startswith('http_') or reason in ('network', 'timeout',
+                                                'bad_response_json',
+                                                'bad_response_shape'):
+        return 502
+    return 400
+
+
+@app.get('/api/rulecards')
+def list_rulecards():
+    """已有 Rule Card 清单：[{article, card_path, limits_ready}]。"""
+    return {'cards': rulecard.list_cards()}
+
+
+@app.post('/api/rulecard')
+def upload_rulecard(file: UploadFile = File(...), article: str = Form('')):
+    """上传规格书图片 → Qwen 视觉提取 → 存 Rule Card + 生成该型号限值文件。
+
+    article 非空时覆盖识别出的型号（识别不可靠时的人工兜底）。
+    每个品一张卡：新增型号 = 再传一张它的规格书，不改任何代码。
+    """
+    content = _read_valid_image(file)
+    mime = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+            '.bmp': 'image/bmp'}.get(Path(file.filename or '').suffix.lower(),
+                                     'image/jpeg')
+    data_uri = 'data:%s;base64,%s' % (mime, base64.b64encode(content).decode())
+    try:
+        card = rulecard.extract_rulecard(data_uri, article_override=article)
+        saved = rulecard.save_card(card)
+    except (rulecard.RulecardError, llm.LLMError) as exc:
+        reason = getattr(exc, 'reason', 'unknown')
+        detail = getattr(exc, 'detail', '') or reason
+        log.warning('rulecard 提取失败 reason=%s detail=%s', reason, detail)
+        raise HTTPException(_rulecard_http_status(reason),
+                            f'规格书识别失败: {detail}')
+    log.info('rulecard 入库: %s → %s', saved['article'], saved['limits_path'])
+    return saved
 
 
 @app.post('/api/batch')
@@ -256,19 +325,24 @@ def batch_start(payload: dict = Body(...)):
     csv_path = out_dir / f'{folder.name}_measure.csv'
     batch_id = uuid.uuid4().hex
     batch_name = payload.get('batch_name') or f'{folder.name} {time.strftime("%m-%d %H:%M:%S")}'
+    # 端子型号: 非空时判定用该型号的限值文件, 并写进 batches.article
+    article = rulecard.sanitize_article(payload.get('article') or '')
     with _batch_lock:
         _BATCHES[batch_id] = {
             'batch_id': batch_id, 'folder': str(folder), 'output_dir': str(out_dir),
             'csv_path': str(csv_path), 'total': len(files), 'done': 0,
             'finished': False, 'current': '', 'batch_name': batch_name,
+            'article': article,
             'db_batch_id': None, 'db_error': '', 'samples': [],
         }
     threading.Thread(target=_batch_worker, daemon=True,
                      args=(batch_id, files, out_dir, csv_path,
-                           app.state.model, imgsz, batch_name)).start()
-    log.info('batch %s 开始: %s 共 %d 张 → %s', batch_id, folder, len(files), out_dir)
+                           app.state.model, imgsz, batch_name, article)).start()
+    log.info('batch %s 开始: %s 共 %d 张 → %s (article=%s)',
+             batch_id, folder, len(files), out_dir, article or '-')
     return {'batch_id': batch_id, 'total': len(files),
-            'output_dir': str(out_dir), 'batch_name': batch_name}
+            'output_dir': str(out_dir), 'batch_name': batch_name,
+            'article': article}
 
 
 @app.get('/api/batch/{batch_id}')
@@ -305,7 +379,7 @@ def batch_sample_detail(batch_id: str, sample_name: str):
 
 
 # db 指标名 → 工作台显示名, 反查后前端 NAME_TEXT 才能命中
-_DB_NAME_TO_WB = {'CH': 'Ch', 'CWM': 'Cw', 'AW': 'αw', 'LA': 'La'}
+_DB_NAME_TO_WB = {'CH': 'Ch', 'CWM': 'Cw', 'AW': 'αw', 'LA': 'La', 'BT': 'Bt'}
 
 
 def _image_data_uri(file_path):
@@ -441,7 +515,8 @@ def list_batches():
     rows = []
     for b in db.list_batches():
         rows.append({'id': b['id'], 'name': b['name'], 'created_at': b['created_at'],
-                     'unit': b['unit'], 'sample_count': counts.get(b['id'], 0)})
+                     'unit': b['unit'], 'article': b.get('article') or '',
+                     'sample_count': counts.get(b['id'], 0)})
     return {'batches': rows}
 
 
@@ -456,6 +531,68 @@ def delete_batch(batch_id: int):
         raise HTTPException(404, f'批次 {batch_id} 不存在')
     log.info('删除批次 %s（含级联样本/指标/报告）', batch_id)
     return {'deleted': int(batch_id), 'rows': affected}
+
+
+def _recalibrate_core(db, batch_id):
+    """用 db 里存的 outer/inner 轮廓逐样本重测（BT 逐图独立标定），
+    把 BT 功能上线前入库的 px 批次升级成 mm，并按当前规则重判（含 αw>30°）。
+
+    无轮廓/重测失败的样本跳过保持原值。返回摘要字典。
+    """
+    row = db.get_batch(batch_id)
+    if row is None:
+        raise HTTPException(404, f'批次 {batch_id} 不存在')
+    # 型号有限值文件就用型号的(limits_<型号>.json), 否则回退全局限值;
+    # 同时取卡片上的基材厚度作为本批重标定的 BT 锚点
+    limits_path = rulecard.limits_file_for(row.get('article') or '') \
+        or ai_config.LIMITS_PATH
+    limits = metrics.load_limits(limits_path)
+    base_mm = (limits or {}).get('base_thickness_mm')
+    redone = []       # [(sample_id, 统一指标格式 sample)]
+    skipped = []
+    for s in db.list_samples(batch_id):
+        outer, inner = s.get('outer'), s.get('inner')
+        if not outer:
+            skipped.append({'sample': s['name'], 'reason': 'no_contours'})
+            continue
+        try:
+            outer_poly = np.asarray(outer, dtype=float)
+            inner_poly = np.asarray(inner, dtype=float) if inner else None
+            if inner_poly is not None:
+                kw = {} if base_mm is None else {'base_thickness_mm': base_mm}
+                measures = engine.measure_all(outer_poly, inner_poly, **kw)
+            else:
+                measures = engine._measures_without_inner(outer_poly)
+        except Exception as exc:
+            log.exception('重标定失败 batch=%s sample=%s', batch_id, s['name'])
+            skipped.append({'sample': s['name'],
+                            'reason': '%s: %s' % (type(exc).__name__, exc)})
+            continue
+        redone.append((s['id'],
+                       metrics.from_measures(measures, s['name'],
+                                             status=s['status'])))
+    if not redone:
+        return {'batch_id': batch_id, 'unit': row['unit'], 'recalibrated': 0,
+                'skipped': skipped}
+
+    samples = [sample for _, sample in redone]
+    unit = metrics.unit_of(samples)
+    metrics.apply_limits(samples, limits, unit)   # 限值 + αw>30° 硬规则
+    for sample_id, sample in redone:
+        db.replace_metrics(sample_id, sample['metrics'])
+    if unit != row['unit']:
+        db.update_batch_unit(batch_id, unit)
+    log.info('批次 %s 重标定: %d 样本 → %s, 跳过 %d',
+             batch_id, len(redone), unit, len(skipped))
+    return {'batch_id': batch_id, 'unit': unit, 'recalibrated': len(redone),
+            'skipped': skipped}
+
+
+@app.post('/api/batches/{batch_id}/recalibrate')
+def recalibrate_batch(batch_id: int):
+    """重标定批次为毫米：用库存轮廓重测 + BT 逐图标定 + 重判，写回 db。
+    老批次（BT 功能上线前入库的 px 批次）升级用；新批次本来就是 mm。"""
+    return _recalibrate_core(_store(), int(batch_id))
 
 
 @app.post('/api/report')

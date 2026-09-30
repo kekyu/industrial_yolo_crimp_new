@@ -56,7 +56,8 @@ def build_json_artifact(samples, judgement, generated_at, source, limits_source,
             {"no": numbers[index], "sample": sample["sample"], **metric}
             for index, sample in enumerate(samples)
             for metric in sample["metrics"]
-            if judgement["applied"] and metric["pass"] == metrics.FAIL
+            if metric["pass"] == metrics.FAIL
+            and (judgement["applied"] or metric.get("rule"))
         ],
         "llm": dict(llm_info),
         "guard": guard_report,

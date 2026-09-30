@@ -115,7 +115,7 @@ def attach_report(db, batch_id, out_dir, csv_path=None):
 
 
 def _ingest_core(db, samples, name, limits_path, source_csv="", image_dir=None,
-                 out_dir=None, created_at=None, results_dir=""):
+                 out_dir=None, created_at=None, results_dir="", article=""):
     """核心入库逻辑：samples 已是统一指标格式。返回摘要字典。
 
     samples 每条可选带 outer / inner / file_path 三个字段（工作台批量检测、
@@ -133,17 +133,17 @@ def _ingest_core(db, samples, name, limits_path, source_csv="", image_dir=None,
     judgement = metrics.apply_limits(samples, limits, unit)
     numbers = narrative.numbering(samples)
 
-    # 合格项也标上"判它用的那个限值"
+    # 合格项也标上"判它用的那个限值"；硬规则判过的项已带 limit, 不覆盖
     for sample in samples:
         for metric in sample["metrics"]:
-            if metric["pass"] == metrics.PASS:
+            if metric["pass"] == metrics.PASS and not metric.get("rule"):
                 limit, kind = _single_bound(limits, metric["name"])
                 metric["limit"], metric["kind"] = limit, kind
 
     limits_id = db.insert_limits(**snapshot) if snapshot else None
     batch_id = db.upsert_batch(name=name, source_csv=source_csv, unit=unit,
                                limits_id=limits_id, note=created_at or "",
-                               results_dir=results_dir)
+                               results_dir=results_dir, article=article)
 
     for index, sample in enumerate(samples):
         overlay = ""
@@ -202,15 +202,16 @@ def ingest_batch(db, batch_name=None, csv_path=None, out_dir=None,
 
 def ingest_from_samples(db, samples, batch_name, limits_path=None,
                         image_dir=None, out_dir=None, source_csv="",
-                        created_at=None, results_dir=""):
+                        created_at=None, results_dir="", article=""):
     """直接接工作台 measures 转成的样本列表入库。
 
     samples: [{"sample", "status", "metrics": [{name, value, unit, pass}]}]
     results_dir 透传给 upsert_batch 写进 batches.results_dir 列(复核回写用)。
+    article 是端子型号: 非空时写进 batches.article 列(按型号选限值判定用)。
     """
     limits_path = Path(limits_path) if limits_path else config.LIMITS_PATH
     name = batch_name or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return _ingest_core(db, samples, name, limits_path,
                         source_csv=source_csv, image_dir=image_dir,
                         out_dir=out_dir, created_at=created_at,
-                        results_dir=results_dir)
+                        results_dir=results_dir, article=article)

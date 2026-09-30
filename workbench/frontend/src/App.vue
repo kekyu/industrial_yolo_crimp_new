@@ -28,7 +28,7 @@ const MAX_ZOOM = 8
 const undoStack = ref([])
 const UNDO_DEPTH = 50
 
-const NAME_TEXT = { Ch: '压接高度 Ch', Cw: '可测压接宽度 Cw', αw: '支撑角 αw', La: '支撑间距 La' }
+const NAME_TEXT = { Ch: '压接高度 Ch', Cw: '可测压接宽度 Cw', αw: '支撑角 αw', La: '支撑间距 La', Bt: '基材厚度 Bt' }
 const HIT_PX = 15    // 顶点命中半径(屏幕像素, 随缩放自适应)
 const EDGE_TOL = 6   // 双击插点的边距容差(屏幕像素, 随缩放自适应)
 const MIN_PTS = 3
@@ -87,10 +87,15 @@ function fmtValue(m) {
 function exportCsv() {
   if (!result.value) return
   const m = Object.fromEntries(result.value.measures.map(x => [x.name, x]))
-  const val = name => (m[name] && m[name].value != null) ? m[name].value : ''
+  const cal = result.value.calibration
+  // 长度项只有在 BT 标定成功(单位 mm)时才进 mm 列, 否则留空, 避免 px 数字误入 mm 列
+  const mmVal = name => (cal && m[name] && m[name].unit === 'mm' && m[name].value != null)
+    ? m[name].value : ''
+  const awVal = (m['αw'] && m['αw'].value != null) ? m['αw'].value : ''
   const rows = [
-    ['sample', 'ch_px', 'cw_px', 'aw_deg', 'la_px', 'status'],
-    [result.value.sample, val('Ch'), val('Cw'), val('αw'), val('La'),
+    ['sample', 'ch_mm', 'cw_mm', 'aw_deg', 'la_mm', 'bt_mm', 'bt_px', 'mm_per_pixel', 'status'],
+    [result.value.sample, mmVal('Ch'), mmVal('Cw'), awVal, mmVal('La'), mmVal('Bt'),
+     cal ? cal.bt_px : '', cal ? cal.mm_per_pixel : '',
      result.value.status === 'partial' ? 'ok_no_strands' : result.value.status]
   ]
   const csv = '\ufeff' + rows.map(r => r.join(',')).join('\r\n')
@@ -313,6 +318,11 @@ const batchBusy = ref(false)
 const batchError = ref('')
 let batchTimer = null
 
+// ---- 端子型号 / 规格书 Rule Card（按型号选限值判定）----
+const ruleCards = ref([])          // [{article, card_path, limits_ready}]
+const batchArticle = ref('')       // 本次批量检测选用的型号, '' = 用全局限值
+const uploadingCard = ref(false)
+
 // ---- 批量逐张复核 ----
 const reviewOpen = ref(false)            // 复核对话框开关
 const reviewList = ref([])              // 当前批量每张图概览 [{sample, status, ...}]
@@ -523,11 +533,51 @@ function downloadReport() {
   URL.revokeObjectURL(a.href)
 }
 
-onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); tryRestoreBatch() })
+onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); tryRestoreBatch() })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   if (batchTimer) clearInterval(batchTimer)
 })
+
+// 拉取已有的规格书 Rule Card 清单（型号下拉框数据源）
+async function loadRuleCards() {
+  try {
+    const res = await fetch('/api/rulecards')
+    if (res.ok) {
+      const data = await res.json()
+      ruleCards.value = data.cards || []
+    }
+  } catch (e) { /* 忽略, 下次打开再试 */ }
+}
+
+// 上传规格书图片 → 后端调 Qwen 提取 → 存卡 + 生成该型号限值, 成功后自动选中
+async function uploadRuleCard(option) {
+  const file = option.file
+  uploadingCard.value = true
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 180000)   // 视觉模型较慢, 180s
+    let res
+    try {
+      res = await fetch('/api/rulecard', { method: 'POST', body: form,
+                                           signal: ctrl.signal })
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('规格书识别超时(180s),请重试')
+      throw e
+    } finally { clearTimeout(timer) }
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.detail || ('规格书识别失败(' + res.status + ')'))
+    await loadRuleCards()
+    batchArticle.value = data.article
+    ElMessage.success('规格书已识别：' + data.article + '，限值已生成并选中')
+  } catch (e) {
+    ElMessage.error(e.message || '规格书上传失败')
+  } finally {
+    uploadingCard.value = false
+  }
+}
 
 async function startBatch() {
   const folder = batchFolder.value.trim()
@@ -542,7 +592,9 @@ async function startBatch() {
     const res = await fetch('/api/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder, imgsz: imgsz.value }),
+      // article 非空时后端按该型号限值文件判定并写进批次, 留空回退全局限值
+      body: JSON.stringify({ folder, imgsz: imgsz.value,
+                             article: batchArticle.value || undefined }),
     })
     if (!res.ok) {
       const ct = res.headers.get('content-type') || ''
@@ -752,6 +804,15 @@ function reviewTagType(status) {
                                     :label="NAME_TEXT[m.name]">
                 <b>{{ fmtValue(m) }}</b>
               </el-descriptions-item>
+              <el-descriptions-item v-if="result.calibration" label="物理比例尺">
+                <b>{{ result.calibration.mm_per_pixel }} mm/px</b>
+                <span class="calib-hint">
+                  (本图 Bt {{ result.calibration.bt_px }}px → {{ result.calibration.base_mm }}mm)
+                </span>
+              </el-descriptions-item>
+              <el-descriptions-item v-else label="物理比例尺">
+                <el-tag type="info" size="small">未标定, 长度项为像素</el-tag>
+              </el-descriptions-item>
               <el-descriptions-item label="状态">
                 <el-tag :type="result.status === 'ok' ? 'success' : 'warning'" size="small">
                   {{ result.status }}
@@ -800,6 +861,21 @@ function reviewTagType(status) {
           <template #header>批量检测</template>
           <el-input v-model="batchFolder" placeholder="文件夹路径, 如 C:\工业图片\样张"
                     clearable :disabled="batchBusy" />
+          <div class="article-row">
+            <el-select v-model="batchArticle" class="article-select"
+                       placeholder="端子型号（按规格限值判定，可选）"
+                       clearable filterable allow-create default-first-option
+                       size="small" :disabled="batchBusy">
+              <el-option v-for="c in ruleCards" :key="c.article"
+                         :label="c.article + (c.limits_ready ? '' : '（限值未就绪）')"
+                         :value="c.article" :disabled="!c.limits_ready" />
+            </el-select>
+            <el-upload :show-file-list="false" :auto-upload="true"
+                       :http-request="uploadRuleCard"
+                       accept=".jpg,.jpeg,.png,.bmp" :disabled="batchBusy">
+              <el-button size="small" :loading="uploadingCard">上传规格书</el-button>
+            </el-upload>
+          </div>
           <el-button type="primary" class="batch-btn" :loading="batchBusy"
                      :disabled="batchBusy" @click="startBatch">批量检测</el-button>
           <el-progress v-if="batch" class="batch-progress"
@@ -814,7 +890,10 @@ function reviewTagType(status) {
               完成 {{ batch.done }}/{{ batch.total }} 张,结果已导出到新文件夹:
             </template>
             <p class="batch-path">{{ batch.output_dir }}</p>
-            <p class="edit-hint">结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里</p>
+            <p class="edit-hint">
+              结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里 ·
+              判定限值：{{ batch.article || '全局默认' }}
+            </p>
             <el-button v-if="batch.db_batch_id" type="primary" :loading="reportLoading"
                        class="batch-report-btn" @click="generateBatchReport">
               一键生成 AI 文档
@@ -972,8 +1051,11 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .inner-v { stroke: #2a2aa5; }
 .edit-btn { width: 100%; margin-top: 12px; }
 .edit-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
+.calib-hint { color: #8b93a7; font-size: 11px; margin-left: 6px; }
 .batch-card { margin-top: 12px; }
 .batch-btn { width: 100%; margin-top: 10px; }
+.article-row { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+.article-select { flex: 1; min-width: 0; }
 .batch-progress { margin-top: 10px; }
 .batch-ok, .batch-err { margin-top: 10px; }
 .batch-path { color: #e8ecf4; word-break: break-all; margin: 4px 0 0; font-size: 12px; }

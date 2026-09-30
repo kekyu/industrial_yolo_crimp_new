@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""measure_full.measure_all 的单元测试（施工方案 A3 统一测量入口）
+"""measure_full.measure_all 的单元测试（施工方案 A3 + 2026-09-30 BT 物理标定）
 
-像素优先阶段：单位 px、pass 恒为 None（规格判定后续接入）。
-αw/La 的几何正确性由 supporting_angle 自己的测试覆盖，
-这里只测"统一入口"的行为：格式、数值一致性、失败降级、换算。
+合成 OUTER 夹具的内轮廓底部(y=380)在外部轮廓底部(y=360)之下，BT 无法标定，
+故该夹具上长度项保持像素输出、Bt 为 None（用于覆盖像素/降级路径）；
+BT 毫米标定的正确性由本文件后半的专用矩形夹具（已知 50px 底厚）覆盖。
+αw/La 的几何正确性由 supporting_angle 自己的测试覆盖。
 
 合成数据构造直接沿用 supporting_angle/tests/test_geometry.py 的
 已知答案反推法（OUTER Ω 形凹腔 + make_strands 双 V 槽内轮廓）。
@@ -63,14 +64,19 @@ def get(rows, name):
 
 # ---------------------------------------------------------------- 格式与像素单位
 def test_format_and_pixel_units():
-    """4 项测量，顺序 Ch/Cw/αw/La，键集为方案格式，像素阶段 unit=px、pass=None"""
+    """5 项测量，顺序 Ch/Cw/αw/La/Bt；该夹具 BT 不可标定(内轮廓底在外部轮廓底
+    之下)→ 长度项保持 px、Bt 为 None，pass 恒为 None。"""
     rows = measure_full.measure_all(OUTER, make_strands(9.0))
-    assert [r["name"] for r in rows] == ["Ch", "Cw", "αw", "La"]
+    assert [r["name"] for r in rows] == ["Ch", "Cw", "αw", "La", "Bt"]
+    base_keys = {"name", "value", "unit", "line", "pass"}
     for r in rows:
-        assert set(r) == {"name", "value", "unit", "line", "pass"}
+        assert base_keys <= set(r)
         assert r["pass"] is None
     assert [get(rows, n)["unit"] for n in ("Ch", "Cw", "La")] == ["px"] * 3
     assert get(rows, "αw")["unit"] == "deg"
+    assert get(rows, "Bt")["value"] is None
+    assert get(rows, "Bt")["mm_per_pixel"] is None
+    assert get(rows, "Bt")["error"] == "bt_out_of_range"
 
 
 # ---------------------------------------------------------------- Ch/Cw 与现有实现一致
@@ -131,3 +137,87 @@ def test_scale_converts_to_mm():
     assert get(rows, "Cw")["value"] == round(round(100.0, 2) * 0.0042, 3)
     assert get(rows, "La")["unit"] == "mm"
     assert get(rows, "αw")["unit"] == "deg"
+
+
+# ---------------------------------------------------------------- BT 自动物理标定
+# 物理一致的矩形端子夹具: 外轮廓 480×300, 内轮廓底部壁厚 50px(其余间隙 40)。
+CAL_OUTER = np.array([[60, 100], [540, 100], [540, 400], [60, 400]],
+                     dtype=np.float32)
+CAL_INNER = np.array([[100, 140], [500, 140], [500, 350], [100, 350]],
+                     dtype=np.float32)
+BT_GAP_PX = 50.0
+
+
+def _cal_rows(outer=CAL_OUTER, inner=CAL_INNER):
+    """矩形无 V 槽/凹腔, αw 必报警, 测试统一静音。"""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return measure_full.measure_all(outer, inner)
+
+
+def test_bt_anchor_and_mm_per_pixel():
+    """BT=inner hit(350)→lowest(400) 竖直距离 50px; 比例尺 0.2/50=0.004 mm/px;
+    Bt 数值恒为标称 0.2mm。"""
+    rows = _cal_rows()
+    bt = get(rows, "Bt")
+    assert bt["unit"] == "mm" and bt["value"] == 0.2
+    assert bt["bt_px"] == BT_GAP_PX
+    assert bt["mm_per_pixel"] == 0.004
+    # 测量线 inner hit→lowest, 长度即 BT, 方向竖直
+    line = bt["line"]
+    np.testing.assert_allclose(line, [[300, 350], [300, 400]], atol=1e-6)
+    line_len = float(np.hypot(*(line[1] - line[0])))
+    assert abs(line_len - BT_GAP_PX) < 1e-6
+
+
+def test_lengths_converted_per_image():
+    """Ch=300px→1.2mm, Cw=480px→1.92mm；长度项单位 mm, αw 恒 deg。"""
+    rows = _cal_rows()
+    assert get(rows, "Ch")["value"] == 1.2
+    assert get(rows, "Cw")["value"] == 1.92
+    assert get(rows, "Ch")["unit"] == get(rows, "Cw")["unit"] == "mm"
+    assert get(rows, "αw")["unit"] == "deg"
+
+
+def test_bt_line_perpendicular_to_baseline():
+    """强制方向约束: BT 线必须平行于 CH 测量方向(垂直于 Cw 基准线)。
+    把夹具整体倾斜 15° 后, 物理尺寸不变, 垂直约束仍成立。"""
+    from geometry_utils import _rotate_about
+    center = CAL_OUTER.mean(axis=0)
+    tilted_o = _rotate_about(CAL_OUTER.astype(np.float64), center, -15.0)
+    tilted_i = _rotate_about(CAL_INNER.astype(np.float64), center, -15.0)
+    rows = _cal_rows(tilted_o, tilted_i)
+    bt = get(rows, "Bt")
+    assert abs(bt["bt_px"] - BT_GAP_PX) < 0.05          # 刚体旋转距离不变
+    bt_v = bt["line"][1] - bt["line"][0]
+    cw_v = get(rows, "Cw")["line"][1] - get(rows, "Cw")["line"][0]
+    ch_v = get(rows, "Ch")["line"][1] - get(rows, "Ch")["line"][0]
+    assert abs(float(np.dot(bt_v, cw_v) /
+                     (np.linalg.norm(bt_v) * np.linalg.norm(cw_v)))) < 1e-6
+    # BT 与 Ch 测量方向平行（同向/反向都算平行）
+    assert abs(abs(float(np.dot(bt_v, ch_v) /
+                        (np.linalg.norm(bt_v) * np.linalg.norm(ch_v)))) - 1) < 1e-6
+
+
+def test_scale_is_per_image():
+    """同一张端子放大 2 倍重拍: bt_px 翻倍、mm_per_pixel 减半,
+    但 Ch/Cw/Bt 的毫米结果必须逐位一致 —— 证明比例尺逐图独立且不依赖分辨率。"""
+    rows1 = _cal_rows()
+    rows2 = _cal_rows(CAL_OUTER * 2.0, CAL_INNER * 2.0)
+    assert get(rows2, "Bt")["bt_px"] == BT_GAP_PX * 2
+    assert get(rows2, "Bt")["mm_per_pixel"] == 0.002
+    for name in ("Ch", "Cw", "Bt"):
+        assert get(rows1, name)["value"] == get(rows2, name)["value"]
+
+
+def test_bt_failure_keeps_pixel():
+    """BT 比例越界(内轮廓贴底 2px, bt/Ch≈0.007<0.08)→ 不标定, 长度项回退像素,
+    Bt=None, 但 Ch/Cw 照常输出不报错。"""
+    outer = np.array([[0, 0], [400, 0], [400, 300], [0, 300]], dtype=np.float32)
+    inner = np.array([[40, 20], [360, 20], [360, 298], [40, 298]], dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rows = measure_full.measure_all(outer, inner)
+    assert get(rows, "Ch")["unit"] == "px"
+    assert get(rows, "Bt")["value"] is None
+    assert get(rows, "Bt")["error"] == "bt_out_of_range"

@@ -47,3 +47,10 @@ LLM_API_KEY = (os.environ.get("CRIMP_LLM_API_KEY")
                or os.environ.get("DEEPSEEK_API_KEY", ""))
 LLM_MODEL = os.environ.get("CRIMP_LLM_MODEL", "deepseek-chat")
 LLM_TIMEOUT = float(os.environ.get("CRIMP_LLM_TIMEOUT", "30"))
+
+# 规格书识别（Qwen 视觉，OpenAI 兼容，ModelScope）
+QWEN_BASE_URL = os.environ.get("CRIMP_QWEN_BASE_URL",
+                               "https://api-inference.modelscope.cn/v1")
+QWEN_API_KEY = os.environ.get("CRIMP_QWEN_API_KEY", "")
+QWEN_MODEL = os.environ.get("CRIMP_QWEN_MODEL", "Qwen/Qwen3.5-35B-A3B")
+QWEN_TIMEOUT = float(os.environ.get("CRIMP_QWEN_TIMEOUT", "120"))

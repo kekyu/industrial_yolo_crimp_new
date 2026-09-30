@@ -18,7 +18,8 @@ import json
 from pathlib import Path
 
 # 工作台指标名 → 本模块指标名（与 limits.json 对齐）
-WB_NAME_MAP = {"Ch": "CH", "Cw": "CWM", "αw": "AW", "La": "LA"}
+# Bt = Base Thickness 基材厚度（BT 标定锚点, 标称 0.20mm, 一般无限值）
+WB_NAME_MAP = {"Ch": "CH", "Cw": "CWM", "αw": "AW", "La": "LA", "Bt": "BT"}
 
 # CSV 列 → (指标名, 单位)。像素列与毫米列二选一，见 _columns_for。
 _PX_COLUMNS = [("cwm_px", "CWM", "px"), ("ch_px", "CH", "px")]
@@ -29,6 +30,12 @@ _EXTRA_COLUMNS = [("angle_deg", "倾角", "°"), ("fill_ratio", "面积比", "")
 
 # 判定结果取值。unknown = 没有判定依据，既不等于合格也不等于不合格。
 PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
+
+# 支撑角硬规则：αw(AW) 大于 30° 即判不合格。与限值文件无关、始终生效
+# （角度单位恒为 deg，不存在 px/mm 单位错配问题）。metric 上标 rule 以便
+# 报告/问答在限值整体不生效（如单位错配）时仍认可这一项判定。
+AW_MAX_DEG = 30.0
+AW_RULE = "aw_gt_30"
 
 
 def unit_of(samples):
@@ -160,11 +167,40 @@ def _limits_for(limits, name):
     return block
 
 
+def _apply_aw_rule(samples):
+    """支撑角硬规则：AW > 30° 判 Fail，否则判 Pass（若限值没已经判它 Fail）。
+
+    返回不合格项数。规则判过的指标带 rule/limit/kind，PASS 项也带上限值
+    30°，让前端和报告能看到"判它用的是哪条"。
+    """
+    failed = 0
+    for sample in samples:
+        for metric in sample["metrics"]:
+            if metric["name"] != "AW":
+                continue
+            try:
+                value = float(metric["value"])
+            except (TypeError, ValueError):
+                continue
+            metric["rule"] = AW_RULE
+            metric["kind"] = "upper"
+            metric["limit"] = AW_MAX_DEG
+            if value > AW_MAX_DEG:
+                metric["pass"] = FAIL
+                metric["dev"] = round(value - AW_MAX_DEG, 2)
+                failed += 1
+            elif metric["pass"] != FAIL:
+                metric["pass"] = PASS
+                metric["dev"] = None
+    return failed
+
+
 def apply_limits(samples, limits, unit):
     """按限值给指标填 pass，返回判定口径说明。
 
     只判**有限值**的指标；缺 lower 就不判偏低（不能把缺字段当 0），缺 upper
     同理。边界值算合格。单位对不上则整体不判，并如实记原因。
+    支撑角硬规则（AW > 30°）与限值文件无关，始终生效。
     """
     info = {"configured": limits is not None,
             "applied": False,
@@ -174,27 +210,28 @@ def apply_limits(samples, limits, unit):
 
     if limits is None:
         info["reason"] = "not_configured"
-        return info
-    if info["limits_unit"] != unit:
+    elif info["limits_unit"] != unit:
         info["reason"] = "unit_mismatch"
-        return info
+    else:
+        info["applied"] = True
+        for sample in samples:
+            for metric in sample["metrics"]:
+                block = _limits_for(limits, metric["name"])
+                if block is None:
+                    continue
+                value = float(metric["value"])
+                # 偏差先取整再交给报告：207.1 - 210.0 直接算出来是 -2.9000000000000057
+                if block.get("upper") is not None and value > float(block["upper"]):
+                    metric.update({"pass": FAIL, "kind": "upper",
+                                   "limit": float(block["upper"]),
+                                   "dev": round(value - float(block["upper"]), 2)})
+                elif block.get("lower") is not None and value < float(block["lower"]):
+                    metric.update({"pass": FAIL, "kind": "lower",
+                                   "limit": float(block["lower"]),
+                                   "dev": round(value - float(block["lower"]), 2)})
+                else:
+                    metric["pass"] = PASS
 
-    info["applied"] = True
-    for sample in samples:
-        for metric in sample["metrics"]:
-            block = _limits_for(limits, metric["name"])
-            if block is None:
-                continue
-            value = float(metric["value"])
-            # 偏差先取整再交给报告：207.1 - 210.0 直接算出来是 -2.9000000000000057
-            if block.get("upper") is not None and value > float(block["upper"]):
-                metric.update({"pass": FAIL, "kind": "upper",
-                               "limit": float(block["upper"]),
-                               "dev": round(value - float(block["upper"]), 2)})
-            elif block.get("lower") is not None and value < float(block["lower"]):
-                metric.update({"pass": FAIL, "kind": "lower",
-                               "limit": float(block["lower"]),
-                               "dev": round(value - float(block["lower"]), 2)})
-            else:
-                metric["pass"] = PASS
+    info["aw_rule"] = {"threshold": AW_MAX_DEG,
+                       "failed": _apply_aw_rule(samples)}
     return info

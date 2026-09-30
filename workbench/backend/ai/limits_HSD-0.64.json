@@ -1,0 +1,28 @@
+{
+  "schema": "crimp.limits/1",
+  "unit": "mm",
+  "article": "HSD-0.64",
+  "note": "由规格图识别的 Rule Card HSD-0.64.json 生成（HSD-0.64），来源可溯源。",
+  "default": {
+    "CH": {
+      "lower": 1.9,
+      "upper": 2.1,
+      "unit": "mm"
+    },
+    "CWM": {
+      "lower": 3.0,
+      "upper": 3.4,
+      "unit": "mm"
+    },
+    "LA": {
+      "lower": 0.35,
+      "upper": 0.45,
+      "unit": "mm"
+    },
+    "AW": {
+      "upper": 30.0,
+      "unit": "deg"
+    }
+  },
+  "base_thickness_mm": 0.2
+}

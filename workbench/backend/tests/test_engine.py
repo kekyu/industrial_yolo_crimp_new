@@ -57,7 +57,7 @@ def test_analyze_file_ok():
     assert res['status'] == 'ok'
     assert res['sample'] == '测试样本'
     assert res['image'].startswith('data:image/png;base64,')
-    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La', 'Bt']
     ch = res['measures'][0]['value']
     cw = res['measures'][1]['value']
     assert ch > 0 and cw > ch
@@ -65,6 +65,11 @@ def test_analyze_file_ok():
     assert res['measures'][0]['line'] is not None
     assert set(res['time_cost']) == {'detect_s', 'measure_s'}
     assert res['error'] is None
+    # 合成夹具: 基部壁厚 10px → 0.02 mm/px, Ch=40px→0.8mm; 每张图独立标定
+    assert res['calibration'] == {'bt_px': 10.0, 'mm_per_pixel': 0.02,
+                                  'base_mm': 0.2}
+    assert res['measures'][4]['name'] == 'Bt'
+    assert res['measures'][4]['value'] == 0.2
 
 
 def test_analyze_file_no_detection():
@@ -81,8 +86,11 @@ def test_analyze_file_partial_without_inner():
     model = FakeModel(FakeResult([outer], [1], [0.9]))
     res = engine.analyze_file(model, make_jpg_bytes(), 'x.jpg', imgsz=640)
     assert res['status'] == 'partial'
-    assert res['measures'][0]['value'] > 0      # Ch 有值
+    assert res['measures'][0]['value'] > 0      # Ch 有值(像素)
     assert res['measures'][2]['value'] is None  # αw 无内轮廓
+    assert res['calibration'] is None           # 无内轮廓 → 无法 BT 标定
+    assert res['measures'][4]['name'] == 'Bt'
+    assert res['measures'][4]['value'] is None
 
 
 def test_analyze_file_geometry_error():
@@ -117,19 +125,21 @@ def test_remeasure_ok():
     res = engine.remeasure(outer, inner, make_jpg_bytes(), 'x.jpg')
     assert res['status'] == 'ok'
     assert res['image'].startswith('data:image/png;base64,')
-    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La']
+    assert [m['name'] for m in res['measures']] == ['Ch', 'Cw', 'αw', 'La', 'Bt']
     assert res['measures'][0]['value'] > 0 and res['measures'][1]['value'] > res['measures'][0]['value']
     assert set(res['time_cost']) == {'detect_s', 'measure_s'}
     assert res['error'] is None
     assert res['outer'] == outer.tolist() and res['inner'] == inner.tolist()
+    assert res['calibration']['mm_per_pixel'] == 0.02
 
 
 def test_remeasure_partial():
     outer = rect_points(100, 40, 10, 10)
     res = engine.remeasure(outer, None, make_jpg_bytes(), 'x.jpg')
     assert res['status'] == 'partial'
-    assert res['measures'][0]['value'] > 0      # Ch 有值
+    assert res['measures'][0]['value'] > 0      # Ch 有值(像素)
     assert res['measures'][2]['value'] is None  # αw 无内轮廓
+    assert res['calibration'] is None
     assert res['outer'] == outer.tolist() and res['inner'] is None
 
 

@@ -169,7 +169,7 @@ def build_payload(samples, judgement, generated_at):
     failed = []
     for sample in samples:
         for metric in sample["metrics"]:
-            if applied and metric["pass"] == metrics.FAIL:
+            if metric["pass"] == metrics.FAIL and (applied or metric.get("rule")):
                 failed.append({
                     "试样": sample["sample"], "指标": metric["name"],
                     "数值": metric["value"], "单位": metric["unit"],
@@ -196,12 +196,18 @@ def build_payload(samples, judgement, generated_at):
     }
 
 
+def _judged(metric, applied):
+    """这一项有没有真的判过：限值整体生效，或它被硬规则（αw>30°）判过。"""
+    return bool(applied or metric.get("rule"))
+
+
 def _verdict(metric, applied):
     """判定没生效时，指标一律显示"未判定"。
 
     不能因为上游数据里躺着一个 fail 标记就报超标——判定必须真的算过。
+    硬规则判过的指标（带 rule）即使限值整体不生效也显示真实判定。
     """
-    if not applied:
+    if not _judged(metric, applied):
         return VERDICT_TEXT[metrics.UNKNOWN]
     return VERDICT_TEXT[metric["pass"]]
 
@@ -241,7 +247,7 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
                  stat["measured"], stat["metrics"], stat["judged"],
                  stat["failed"], stat["failed_samples"])
     else:
-        book.add("本次检测覆盖 %d 个试样、%d 项指标；本次不做合格判定。",
+        book.add("本次检测覆盖 %d 个试样、%d 项指标；长度项本次不做合格判定。",
                  stat["measured"], stat["metrics"])
         if judgement["reason"] == "unit_mismatch":
             book.add("原因：限值单位是 %s，与本批测量单位 %s 不一致。",
@@ -249,6 +255,11 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
         else:
             book.raw("原因：限值文件缺失或为空。本次只做描述性统计，"
                      "不能据此认为全部合格。")
+        aw_rule = judgement.get("aw_rule") or {}
+        if stat["judged"]:
+            book.add("其中支撑角 αw 按内置规则（大于 %s° 判不合格）判定："
+                     "%d 项未通过。", "%g" % aw_rule.get("threshold", 30.0),
+                     aw_rule.get("failed", 0))
     book.blank()
 
     # ---- 二、超标项 ----
@@ -257,10 +268,12 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
     failed = [(i, sample, metric)
               for i, sample in enumerate(samples)
               for metric in sample["metrics"]
-              if applied and metric["pass"] == metrics.FAIL]
+              if metric["pass"] == metrics.FAIL and _judged(metric, applied)]
     if not failed:
         if applied:
             book.raw("本次检测未发现未通过的指标项。")
+        elif stat["judged"]:
+            book.raw("支撑角规则判定项均未超标；长度项未做合格判定。")
         else:
             book.raw("本次未做合格判定，因此没有超标项。")
         book.blank()
