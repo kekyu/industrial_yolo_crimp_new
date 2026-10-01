@@ -163,7 +163,8 @@ def _ingest_core(db, samples, name, limits_path, source_csv="", image_dir=None,
             status=sample["status"],
             overlay_path=overlay,
             image_path=image_path,
-            outer_json=outer_json, inner_json=inner_json)
+            outer_json=outer_json, inner_json=inner_json,
+            image_hash=sample.get("image_hash", ""))
         db.replace_metrics(sample_id, sample["metrics"])
     db.prune_samples(batch_id, [sample["sample"] for sample in samples])
 

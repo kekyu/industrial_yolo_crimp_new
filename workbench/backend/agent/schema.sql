@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS samples (
     status       TEXT DEFAULT '',
     overlay_path TEXT DEFAULT '',             -- 只存路径，图不进库
     image_path   TEXT DEFAULT '',
+    image_hash   TEXT DEFAULT '',             -- 原图字节 SHA-256, 同图再上传时复用已编辑轮廓
     outer_json   TEXT DEFAULT '',             -- 外轮廓点集 [[x,y],...] 持久化, 供后端重启后复核
     inner_json   TEXT DEFAULT '',             -- 内轮廓点集, 同上
     UNIQUE(batch_id, name)
@@ -93,7 +94,27 @@ CREATE TABLE IF NOT EXISTS messages (
     numbers_ok      INTEGER                   -- NULL = 不适用（用户说的话）
 );
 
+-- 检测记录：人工确认闭环的最终产物（B4 之后由工程师提交）。
+-- 算法结果 + AI 意见 + 人工最终判定同一行留档，供历史追溯 / 误判统计 / 模型优化。
+-- 图片不进库：文件存 data/images/<id><ext>，这里只记路径。
+CREATE TABLE IF NOT EXISTS detection_records (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at       TEXT NOT NULL,
+    article          TEXT DEFAULT '',
+    batch_id         INTEGER,                   -- 预留：批次样本确认时挂批次
+    image_path       TEXT DEFAULT '',           -- 图片在磁盘上, 库里只存路径
+    ch               TEXT DEFAULT '',           -- 数值仍是 TEXT, 与全库逐位一致规矩一致
+    cw               TEXT DEFAULT '',
+    la               TEXT DEFAULT '',
+    aw               TEXT DEFAULT '',
+    measures_json    TEXT DEFAULT '',           -- 全量测量行(含单位/判定)保真留档
+    algorithm_result TEXT DEFAULT 'unknown',    -- ok / ng / unknown, 服务端重判
+    ai_opinion       TEXT DEFAULT '',           -- 当时展示的 AI 意见 JSON, 仅留档不生效
+    human_result     TEXT NOT NULL              -- ok / ng, 人工最终决定
+);
+
 CREATE INDEX IF NOT EXISTS idx_samples_batch ON samples(batch_id);
 CREATE INDEX IF NOT EXISTS idx_metrics_sample ON metrics(sample_id);
 CREATE INDEX IF NOT EXISTS idx_reports_batch ON reports(batch_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_detection_records_time ON detection_records(id);

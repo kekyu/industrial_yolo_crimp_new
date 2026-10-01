@@ -85,6 +85,13 @@ class Store:
             if "inner_json" not in cols:
                 self.conn.execute(
                     "ALTER TABLE samples ADD COLUMN inner_json TEXT DEFAULT ''")
+            # image_hash: 同一张图再次上传时, 按它找到上次编辑保存的轮廓直接复用
+            if "image_hash" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE samples ADD COLUMN image_hash TEXT DEFAULT ''")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_samples_hash"
+                " ON samples(image_hash)")
             # 同理给 batches 补 results_dir(批量结果文件夹路径, 复核回写用)
             # 和 article(端子型号, 按型号选限值判定用)
             bcols = {row["name"] for row in self.conn.execute(
@@ -192,10 +199,11 @@ class Store:
 
     def upsert_sample(self, batch_id, name, no="", status="",
                       overlay_path="", image_path="",
-                      outer_json="", inner_json=""):
+                      outer_json="", inner_json="", image_hash=""):
         """按 (批次, 样本名) 去重，返回稳定的 id。
 
         outer_json / inner_json 存点集 JSON 串，供后端重启后从 db 恢复核。
+        image_hash 存原图字节指纹；空串不清空已有值（兼容不传的 CSV 入口）。
         """
         with self._lock:
             row = self.conn.execute(
@@ -205,19 +213,36 @@ class Store:
                 sample_id = row["id"]
                 self.conn.execute(
                     "UPDATE samples SET no=?, status=?, overlay_path=?,"
-                    " image_path=?, outer_json=?, inner_json=? WHERE id=?",
+                    " image_path=?, outer_json=?, inner_json=?,"
+                    " image_hash=COALESCE(NULLIF(?, ''), image_hash) WHERE id=?",
                     (no, status, overlay_path, image_path,
-                     outer_json, inner_json, sample_id))
+                     outer_json, inner_json, image_hash, sample_id))
             else:
                 cursor = self.conn.execute(
                     "INSERT INTO samples (batch_id, no, name, status,"
-                    " overlay_path, image_path, outer_json, inner_json)"
-                    " VALUES (?,?,?,?,?,?,?,?)",
+                    " overlay_path, image_path, outer_json, inner_json,"
+                    " image_hash) VALUES (?,?,?,?,?,?,?,?,?)",
                     (batch_id, no, name, status, overlay_path, image_path,
-                     outer_json, inner_json))
+                     outer_json, inner_json, image_hash))
                 sample_id = cursor.lastrowid
             self.conn.commit()
         return sample_id
+
+    def find_edited_sample_by_hash(self, image_hash):
+        """按图片指纹找最近一次"编辑保存过轮廓"的样本（跨批次，取最新一条）。
+
+        只认带外轮廓点集的行（outer_json 非空）；没有任何编辑历史时返回 None。
+        同一张图被多个批次保存过时，最新编辑的生效。
+        """
+        if not image_hash:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT s.*, b.name AS batch_name FROM samples s"
+                " JOIN batches b ON b.id = s.batch_id"
+                " WHERE s.image_hash=? AND s.outer_json<>''"
+                " ORDER BY s.id DESC LIMIT 1", (image_hash,)).fetchone()
+        return self._attach_points(_row(row))
 
     def replace_metrics(self, sample_id, metrics):
         """整批替换该样本的指标。重复导入不会堆叠。
@@ -415,6 +440,84 @@ class Store:
                 "SELECT id, batch_id, created_at, llm_used, llm_model,"
                 " llm_reason, guard_ok, guard_checked FROM reports"
                 " WHERE batch_id=? ORDER BY id DESC", (batch_id,))]
+
+    # ---------- 检测记录（人工确认闭环） ----------
+
+    @property
+    def images_dir(self):
+        """确认记录的图片目录：跟库文件同级的 images/。图不进库，只存路径。"""
+        d = self.path.parent / "images"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def add_detection_record(self, article, batch_id, measures, algorithm_result,
+                             ai_opinion, human_result, created_at=None):
+        """插入一条人工确认记录，返回 id（图片路径由调用方拿 id 落盘后补写）。
+
+        human_result 是人工的最终决定，只接受 ok/ng。
+        ch/cw/la/aw 四列是为了 SQL 直接筛选做的冗余；完整保真在 measures_json。
+        """
+        if human_result not in ("ok", "ng"):
+            raise ValueError("human_result 只接受 ok/ng，收到 %r" % human_result)
+        flat = {m.get("name"): m.get("value") for m in measures}
+        cell = lambda name: ("" if flat.get(name) is None else str(flat[name]))
+        with self._lock:
+            cursor = self.conn.execute(
+                "INSERT INTO detection_records (created_at, article, batch_id,"
+                " ch, cw, la, aw, measures_json, algorithm_result, ai_opinion,"
+                " human_result) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (created_at or _now(), article or "", batch_id,
+                 cell("Ch"), cell("Cw"), cell("La"), cell("αw"),
+                 json.dumps(measures, ensure_ascii=False),
+                 algorithm_result, ai_opinion or "", human_result))
+            self.conn.commit()
+        return cursor.lastrowid
+
+    def set_detection_image(self, record_id, image_path):
+        with self._lock:
+            self.conn.execute(
+                "UPDATE detection_records SET image_path=? WHERE id=?",
+                (image_path, record_id))
+            self.conn.commit()
+
+    def get_detection_record(self, record_id):
+        with self._lock:
+            return _row(self.conn.execute(
+                "SELECT * FROM detection_records WHERE id=?",
+                (record_id,)).fetchone())
+
+    def list_detection_records(self, limit=50):
+        """新确认的在前。不含 measures_json/ai_opinion（体量大，详情按 id 再查）。
+
+        mismatch = 算法判定与人工判定不一致——误判统计的源头；算法 unknown 不算。
+        本机绝对路径不下发，图片走 /api/detection-records/{id}/image。
+        """
+        with self._lock:
+            records = [dict(row) for row in self.conn.execute(
+                "SELECT id, created_at, article, batch_id, ch, cw, la, aw,"
+                " algorithm_result, human_result, image_path"
+                " FROM detection_records ORDER BY id DESC LIMIT ?", (limit,))]
+        for rec in records:
+            rec["has_image"] = bool(rec.pop("image_path"))
+            rec["mismatch"] = (rec["algorithm_result"] in ("ok", "ng")
+                               and rec["algorithm_result"] != rec["human_result"])
+        return records
+
+    def detection_stats(self):
+        """人工确认记录的全量统计（历史面板顶部用）：
+        总数 / 人工 OK / 人工 NG / 算法与人工不一致数（误判留档）。"""
+        with self._lock:
+            total, ok, ng = self.conn.execute(
+                "SELECT COUNT(*),"
+                " SUM(CASE WHEN human_result='ok' THEN 1 ELSE 0 END),"
+                " SUM(CASE WHEN human_result='ng' THEN 1 ELSE 0 END)"
+                " FROM detection_records").fetchone()
+            mismatch = self.conn.execute(
+                "SELECT COUNT(*) FROM detection_records"
+                " WHERE algorithm_result IN ('ok','ng')"
+                " AND algorithm_result <> human_result").fetchone()[0]
+        return {"total": total or 0, "ok": ok or 0, "ng": ng or 0,
+                "mismatch": mismatch or 0}
 
     # ---------- 对话 ----------
 

@@ -54,3 +54,12 @@ QWEN_BASE_URL = os.environ.get("CRIMP_QWEN_BASE_URL",
 QWEN_API_KEY = os.environ.get("CRIMP_QWEN_API_KEY", "")
 QWEN_MODEL = os.environ.get("CRIMP_QWEN_MODEL", "Qwen/Qwen3.5-35B-A3B")
 QWEN_TIMEOUT = float(os.environ.get("CRIMP_QWEN_TIMEOUT", "120"))
+
+# B4 VLM 复核二诊：外部视觉 API 的服务端总开关，默认关闭。
+# 必须在 local.env 显式写 CRIMP_VLM_SECOND_OPINION=1 才允许联网二诊；
+# 前端另有一层手动开关（默认关），两层同时打开才会发图给外部模型。
+VLM_SECOND_OPINION_ENABLED = (
+    os.environ.get("CRIMP_VLM_SECOND_OPINION", "").strip().lower()
+    in ("1", "true", "yes", "on"))
+# 二诊默认复用 Qwen 视觉模型，可用 CRIMP_VLM_MODEL 单独指定（如 Qwen2.5-VL 系列）
+VLM_MODEL = os.environ.get("CRIMP_VLM_MODEL", QWEN_MODEL)

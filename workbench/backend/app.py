@@ -12,6 +12,7 @@
   .venv\\Scripts\\python.exe -m uvicorn workbench.backend.app:app --port 8765
 """
 import base64
+import hashlib
 import json
 import logging
 import threading
@@ -23,11 +24,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
-from workbench.backend.ai import ai_config, ai_report, llm, metrics, rulecard
+from workbench.backend.ai import (ai_config, ai_report, llm, metrics,
+                                  rulecard, second_opinion)
 from workbench.backend.agent import assistant, ingest, store
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
@@ -103,32 +105,186 @@ def _parse_poly(value, label):
     return poly
 
 
+def _limits_for_article(article):
+    """该型号的限值文件（无型号回退全局限值）；文件损坏按"无限值"处理，不炸请求。"""
+    path = rulecard.limits_file_for(article) or ai_config.LIMITS_PATH
+    try:
+        return metrics.load_limits(path)
+    except Exception:
+        log.exception('限值文件读取失败, 本次长度项不判定: %s', path)
+        return None
+
+
+def _judge_measures(measures, article, status='ok'):
+    """服务端按型号限值给引擎 measures 行补 pass/limit/kind/dev/rule 判定字段。
+
+    判定只在服务端做，前端只负责展示 ✔/✗（B4 红线：AI 二诊也不能改这些字段）。
+    返回 (info, limits)；measures 行被原地补字段。
+    """
+    sample = metrics.from_measures(measures, '_', status=status)
+    limits = _limits_for_article(article)
+    unit = metrics.unit_of([sample])
+    info = metrics.apply_limits([sample], limits, unit)
+    judged = {m['name']: m for m in sample['metrics']}
+    for row in measures:
+        hit = judged.get(metrics.WB_NAME_MAP.get(row['name'], row['name']))
+        if hit:
+            row['pass'] = hit['pass']
+            for key in ('limit', 'kind', 'dev', 'rule'):
+                if hit.get(key) is not None:
+                    row[key] = hit[key]
+    return info, limits
+
+
+def _image_hash(content):
+    """原图字节指纹（SHA-256 hex）。同一张图改名/换批次再传, 指纹不变——
+    这就是"再次上传复用上次编辑轮廓"的匹配键。"""
+    return hashlib.sha256(content).hexdigest()
+
+
 @app.post('/api/analyze')
-def analyze(file: UploadFile = File(...), imgsz: int = Form(640)):
+def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
+            article: str = Form('')):
     if getattr(app.state, 'model', None) is None:
         raise HTTPException(503, '模型未就绪: models/best.onnx 不存在或加载失败')
     content = _read_valid_image(file)
+    image_hash = _image_hash(content)
+    # 同图复用：先按指纹查"上次编辑保存过的轮廓", 命中就纯几何重测、跳过 YOLO,
+    # 出来的轮廓和数值就是用户上次编辑完的样子。查不到/查失败才走正常推理。
+    res = None
+    reused = None
     try:
-        return engine.analyze_file(app.state.model, content, file.filename, imgsz)
+        edited = _store().find_edited_sample_by_hash(image_hash)
     except Exception:
-        log.exception('analyze 未预期异常')
-        raise HTTPException(500, '分析失败, 请查看后端窗口日志')
+        log.exception('查询复用轮廓失败, 本次走正常推理')
+        edited = None
+    if edited and edited.get('outer'):
+        try:
+            outer_poly = np.asarray(edited['outer'], dtype=float)
+            inner_pts = edited.get('inner')
+            inner_poly = (np.asarray(inner_pts, dtype=float)
+                          if inner_pts else None)
+            res = engine.remeasure(outer_poly, inner_poly, content,
+                                   file.filename)
+            reused = {'from_batch': edited.get('batch_name', ''),
+                      'sample': edited.get('name', '')}
+            log.info('同图复用已编辑轮廓 hash=%s 来源批次=%s 样本=%s',
+                     image_hash[:12], reused['from_batch'], reused['sample'])
+        except Exception:
+            log.exception('复用轮廓重测失败, 回退正常推理')
+            res = None
+    if res is None:
+        try:
+            res = engine.analyze_file(app.state.model, content, file.filename,
+                                      imgsz)
+        except Exception:
+            log.exception('analyze 未预期异常')
+            raise HTTPException(500, '分析失败, 请查看后端窗口日志')
+    res['image_hash'] = image_hash
+    res['reused'] = reused
+    if res.get('measures'):
+        info, _limits = _judge_measures(
+            res['measures'], article,
+            'ok_no_strands' if res['status'] == 'partial' else res['status'])
+        res['judgment'] = info
+    else:
+        res['judgment'] = None
+    return res
+
+
+@app.get('/api/features')
+def features():
+    """前端功能开关：外部视觉二诊需服务端 + 手动两层开关，这里报服务端这层。"""
+    return {'vlm_second_opinion': ai_config.VLM_SECOND_OPINION_ENABLED}
+
+
+@app.post('/api/second-opinion')
+def second_opinion_endpoint(file: UploadFile | None = File(None),
+                            measures: str = Form(...),
+                            status: str = Form('ok'),
+                            article: str = Form(''),
+                            outer: str = Form(''),
+                            inner: str = Form(''),
+                            use_vlm: str = Form('')):
+    """B4 复核二诊。永远先返回本地规则意见（不联网）；use_vlm 打开且服务端
+    开关启用时，再附一份外部视觉模型意见。AI 意见只展示，不回写 Pass/Fail。"""
+    try:
+        rows = json.loads(measures)
+        if not isinstance(rows, list):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(400, 'measures 必须是 JSON 数组')
+    # 只信几何事实：客户端回传的 pass 一律丢弃，服务端按型号限值重判
+    clean = []
+    for m in rows:
+        if not isinstance(m, dict) or not str(m.get('name', '')).strip():
+            raise HTTPException(400, 'measures 每项必须含 name')
+        clean.append({'name': m['name'], 'value': m.get('value'),
+                      'unit': m.get('unit'), 'line': m.get('line')})
+    sample = metrics.from_measures(clean, '_', status=status)
+    limits = _limits_for_article(article)
+    unit = metrics.unit_of([sample])
+    info = metrics.apply_limits([sample], limits, unit)
+    local = second_opinion.local_opinion(sample, info, limits, status=status)
+
+    vlm_res, vlm_error = None, None
+    want_vlm = str(use_vlm).strip().lower() in ('1', 'true', 'yes', 'on')
+    if want_vlm:
+        if file is None:
+            vlm_error = {'reason': 'no_image',
+                         'detail': '外部视觉二诊需要随请求上传当前图片'}
+        else:
+            try:
+                image_bytes = _read_valid_image(file)
+                try:
+                    outer_pts = json.loads(outer) if outer else None
+                    inner_pts = json.loads(inner) if inner else None
+                except (ValueError, TypeError):
+                    outer_pts, inner_pts = None, None
+                # 脱敏重绘（无文字/无文件名/剥 EXIF/限长边）→ VLM
+                review_jpeg = second_opinion.render_review_image(
+                    image_bytes, outer_pts, inner_pts, clean)
+                vlm_res = second_opinion.vlm_opinion(
+                    review_jpeg, sample, info, limits=limits)
+            except HTTPException:
+                raise
+            except (second_opinion.SecondOpinionError, llm.LLMError) as exc:
+                vlm_error = {'reason': getattr(exc, 'reason',
+                                               type(exc).__name__),
+                             'detail': str(getattr(exc, 'detail', ''))[:300]}
+            except Exception:
+                log.exception('VLM 二诊失败')
+                vlm_error = {'reason': 'unexpected',
+                             'detail': '视觉二诊异常, 请查看后端窗口日志'}
+    return {'local': local, 'vlm': vlm_res, 'vlm_error': vlm_error}
 
 
 @app.post('/api/remeasure')
-def remeasure(file: UploadFile = File(...), outer: str = Form(...), inner: str = Form('')):
-    """编辑轮廓后重测: 纯几何+画图, 无推理, 因此无 503 门禁。
-    outer/inner 为点列表 JSON 字符串(inner 空串表示无内轮廓)。"""
+def remeasure(file: UploadFile = File(...), outer: str = Form(...),
+              inner: str = Form(''), article: str = Form('')):
+    """编辑轮廓后重测: 纯几何, 无推理, 因此无 503 门禁。
+    outer/inner 为点列表 JSON 字符串(inner 空串表示无内轮廓)。
+    article 为当前型号(可选), 用于按该型号限值给每项补 ✔/✗ 判定。"""
     content = _read_valid_image(file)
     outer_poly = _parse_poly(outer, '外轮廓')
     if outer_poly is None:
         raise HTTPException(400, '外轮廓至少 3 个点')
     inner_poly = _parse_poly(inner, '内轮廓')
     try:
-        return engine.remeasure(outer_poly, inner_poly, content, file.filename)
+        res = engine.remeasure(outer_poly, inner_poly, content, file.filename)
     except Exception:
         log.exception('remeasure 未预期异常')
         raise HTTPException(500, '重测失败, 请查看后端窗口日志')
+    res['image_hash'] = _image_hash(content)
+    res['reused'] = None
+    if res.get('measures'):
+        info, _limits = _judge_measures(
+            res['measures'], article,
+            'ok_no_strands' if res['status'] == 'partial' else res['status'])
+        res['judgment'] = info
+    else:
+        res['judgment'] = None
+    return res
 
 
 # ---- 批量检测: 选文件夹 → 后台线程逐张 analyze → 结果图 + 汇总 CSV 落新文件夹 ----
@@ -166,8 +322,29 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
             _BATCHES[batch_id]['current'] = f.name
         try:
             file_bytes = f.read_bytes()
-            res = engine.analyze_file(model, file_bytes, f.name, imgsz,
-                                      base_thickness_mm=base_mm)
+            file_hash = _image_hash(file_bytes)
+            # 批量场景同样支持同图复用：跑批前若该图已在库里被人工编辑过,
+            # 直接用编辑后的轮廓重测, 不再让 YOLO 出初始轮廓
+            edited = None
+            try:
+                edited = _store().find_edited_sample_by_hash(file_hash)
+            except Exception:
+                log.exception('batch 查询复用轮廓失败: %s', f.name)
+            if edited and edited.get('outer'):
+                outer_poly = np.asarray(edited['outer'], dtype=float)
+                inner_pts = edited.get('inner')
+                inner_poly = (np.asarray(inner_pts, dtype=float)
+                              if inner_pts else None)
+                res = engine.remeasure(outer_poly, inner_poly, file_bytes,
+                                       f.name, base_thickness_mm=base_mm)
+                res['reused'] = {'from_batch': edited.get('batch_name', ''),
+                                 'sample': edited.get('name', '')}
+                log.info('batch 同图复用已编辑轮廓: %s ← 批次 %s',
+                         f.name, res['reused']['from_batch'])
+            else:
+                res = engine.analyze_file(model, file_bytes, f.name, imgsz,
+                                          base_thickness_mm=base_mm)
+            res['image_hash'] = file_hash
             uri = res['image']
             mime = uri.split(';', 1)[0].rsplit('/', 1)[-1]      # png / jpeg
             ext = 'jpg' if mime == 'jpeg' else mime
@@ -211,6 +388,7 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
                 'outer': res['outer'],
                 'inner': res['inner'],
                 'file_path': str(f),
+                'image_hash': file_hash,
             })
         except Exception:
             log.exception('batch 单图失败: %s', f.name)
@@ -241,6 +419,7 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
                 sample['outer'] = s.get('outer')
                 sample['inner'] = s.get('inner')
                 sample['file_path'] = s.get('file_path', '')
+                sample['image_hash'] = s.get('image_hash', '')
                 samples.append(sample)
             summary = ingest.ingest_from_samples(_store(), samples,
                                                   batch_name=batch_name,
@@ -456,6 +635,11 @@ def ingest_sample(payload: dict = Body(...)):
     measures = payload.get('measures') or []
     if not isinstance(measures, list):
         raise HTTPException(400, 'measures 必须是数组')
+    # B4 红线：单图展示用的 ✔/✗ 是按当次型号在服务端判的，入库不信客户端
+    # 回传的 pass（批次限值/单位口径可能不同）；报告生成时会按批次限值重判。
+    for m in measures:
+        if isinstance(m, dict):
+            m.pop('pass', None)
     status = str(payload.get('status', 'ok'))
     sample = metrics.from_measures(measures, sample_name, status=status)
     if not sample['metrics']:
@@ -464,6 +648,9 @@ def ingest_sample(payload: dict = Body(...)):
     sample['outer'] = payload.get('outer')
     sample['inner'] = payload.get('inner')
     sample['file_path'] = str(payload.get('file_path') or '')
+    # 图片指纹：随 analyze/remeasure 响应下发, 保存时原样回传,
+    # 以后同一张图再上传就按它找到这次编辑的轮廓复用
+    sample['image_hash'] = str(payload.get('image_hash') or '')
 
     batch_name = payload.get('batch_name')
     batch_id = payload.get('batch_id')
@@ -505,6 +692,117 @@ def ingest_sample(payload: dict = Body(...)):
     return {'batch_id': summary['batch_id'], 'batch_name': summary['batch_name'],
             'sample_count': summary['samples'],
             'synced_png': synced_png, 'synced_labels': synced_labels}
+
+
+# ---------- 检测记录（B4 人工确认闭环） ----------
+
+def _parse_measures_form(measures):
+    """measures 表单字段 → 只含几何事实的干净行（name/value/unit/line）。
+    客户端回传的 pass 等判定字段一律不进——判定只在服务端做。"""
+    try:
+        rows = json.loads(measures)
+        if not isinstance(rows, list) or not rows:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(400, 'measures 必须是非空 JSON 数组')
+    clean = []
+    for m in rows:
+        if not isinstance(m, dict) or not str(m.get('name', '')).strip():
+            raise HTTPException(400, 'measures 每项必须含 name')
+        clean.append({'name': m['name'], 'value': m.get('value'),
+                      'unit': m.get('unit'), 'line': m.get('line')})
+    return clean
+
+
+def _algorithm_result(measures, article, status):
+    """服务端按型号限值重判，给出算法结论 ok/ng/unknown。
+
+    人工确认入库时调用：algorithm_result 由服务端说了算，客户端声称的
+    pass 不作数（与 /api/second-opinion、/api/ingest 同一条红线）。
+    """
+    _info, _limits = _judge_measures(measures, article, status)
+    passes = [m.get('pass') for m in measures]
+    if any(p == 'fail' for p in passes):
+        return 'ng'
+    if any(p == 'pass' for p in passes):
+        return 'ok'
+    return 'unknown'
+
+
+@app.post('/api/detection-records')
+def create_detection_record(file: UploadFile = File(...),
+                            measures: str = Form(...),
+                            article: str = Form(''),
+                            status: str = Form('ok'),
+                            ai_opinion: str = Form(''),
+                            human_result: str = Form(...)):
+    """人工确认入库：算法结果 + AI 意见 + 人工最终判定同一行留档。
+
+    图片存 data/images/<id><ext>（库里只记路径，图不进库）。
+    human_result 只接受 ok/ng；ai_opinion 必须合法 JSON，仅留档不生效。
+    """
+    human = human_result.strip().lower()
+    if human not in ('ok', 'ng'):
+        raise HTTPException(400, 'human_result 只接受 ok/ng')
+    clean = _parse_measures_form(measures)
+    algo = _algorithm_result(clean, article, status)
+    if ai_opinion:
+        try:
+            json.loads(ai_opinion)
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'ai_opinion 必须是 JSON 文本')
+    content = _read_valid_image(file)
+    db = _store()
+    record_id = db.add_detection_record(
+        article=article, batch_id=None, measures=clean,
+        algorithm_result=algo, ai_opinion=ai_opinion, human_result=human)
+    ext = Path(file.filename or '').suffix.lower()
+    if ext not in ALLOWED_EXTS:
+        ext = '.jpg'
+    image_path = db.images_dir / ('%d%s' % (record_id, ext))
+    image_path.write_bytes(content)
+    db.set_detection_image(record_id, str(image_path))
+    return {'id': record_id, 'algorithm_result': algo, 'human_result': human}
+
+
+@app.get('/api/detection-records')
+def list_detection_records(limit: int = 50):
+    """历史确认记录（新的在前），mismatch 标记算法与人工不一致的行。"""
+    limit = max(1, min(limit, 200))
+    db = _store()
+    return {'records': db.list_detection_records(limit),
+            'stats': db.detection_stats()}
+
+
+@app.get('/api/detection-records/{record_id}')
+def detection_record_detail(record_id: int):
+    """单条确认记录详情：全量测量行 + 当时的 AI 意见（供历史面板回看）。"""
+    rec = _store().get_detection_record(record_id)
+    if rec is None:
+        raise HTTPException(404, '记录不存在')
+    try:
+        rec['measures'] = json.loads(rec.pop('measures_json') or '[]')
+    except (ValueError, TypeError):
+        rec['measures'] = []
+    try:
+        rec['ai_opinion_obj'] = json.loads(rec.get('ai_opinion') or 'null')
+    except (ValueError, TypeError):
+        rec['ai_opinion_obj'] = None
+    rec['has_image'] = bool(rec.pop('image_path', ''))
+    rec['mismatch'] = (rec['algorithm_result'] in ('ok', 'ng')
+                       and rec['algorithm_result'] != rec['human_result'])
+    return rec
+
+
+@app.get('/api/detection-records/{record_id}/image')
+def detection_record_image(record_id: int):
+    rec = _store().get_detection_record(record_id)
+    if rec is None or not rec.get('image_path'):
+        raise HTTPException(404, '记录或图片不存在')
+    path = Path(rec['image_path'])
+    if not path.is_file():
+        raise HTTPException(404, '图片文件已丢失')
+    return FileResponse(path)
 
 
 @app.get('/api/batches')

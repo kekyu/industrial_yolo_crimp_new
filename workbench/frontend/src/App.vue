@@ -39,12 +39,14 @@ async function onFileChange(uploadFile) {
   if (!file) return
   errorMsg.value = ''
   result.value = null
+  soData.value = null
   analyzing.value = true
   origFile.value = file
   undoStack.value = []
   const form = new FormData()
   form.append('file', file)
   form.append('imgsz', String(imgsz.value))
+  form.append('article', batchArticle.value || '')
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 120000)   // spec: 请求超时 120s
   try {
@@ -63,6 +65,12 @@ async function onFileChange(uploadFile) {
     result.value = data
     if (data.status === 'no_detection') {
       ElMessage.warning('未检出端子轮廓,可切换 imgsz=1024 重试')
+    } else {
+      if (data.reused) {
+        ElMessage.info('已复用上次编辑保存的轮廓' +
+          (data.reused.from_batch ? '（来自批次：' + data.reused.from_batch + '）' : ''))
+      }
+      maybeAutoSecondOpinion(data)   // 有 ✗ 自动出本地规则二诊（不阻塞）
     }
   } catch (e) {
     if (e.name === 'AbortError') {
@@ -83,6 +91,154 @@ function fmtValue(m) {
   if (m.value === null || m.value === undefined) return 'N/A'
   return m.value + ' ' + m.unit
 }
+
+// ---- B4 AI 复核二诊（红线：只展示建议，绝不回写 Pass/Fail）----
+const soData = ref(null)          // {local, vlm, vlm_error}
+const soLoading = ref(false)
+const vlmEnabled = ref(false)     // 外部视觉 API 手动开关，默认关
+const vlmServerOn = ref(false)    // 服务端总开关（/api/features 报）
+
+async function loadFeatures() {
+  try {
+    const res = await fetch('/api/features')
+    if (res.ok) vlmServerOn.value = (await res.json()).vlm_second_opinion === true
+  } catch (_) { /* 按未启用处理 */ }
+}
+
+function passMark(m) {
+  if (m.pass === 'pass') return { icon: '✔', cls: 'mk-pass', text: '合格' }
+  if (m.pass === 'fail') return { icon: '✗', cls: 'mk-fail', text: '不合格' }
+  return null
+}
+
+async function requestSecondOpinion(useVlm) {
+  if (!result.value || !result.value.measures || !result.value.measures.length) return
+  soLoading.value = true
+  try {
+    const form = new FormData()
+    form.append('measures', JSON.stringify(result.value.measures))
+    form.append('status', result.value.status === 'partial' ? 'ok_no_strands' : result.value.status)
+    form.append('article', batchArticle.value || '')
+    form.append('outer', result.value.outer ? JSON.stringify(result.value.outer) : '')
+    form.append('inner', result.value.inner ? JSON.stringify(result.value.inner) : '')
+    form.append('use_vlm', useVlm ? '1' : '')
+    if (useVlm && origFile.value) form.append('file', origFile.value)
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 180000)   // 视觉模型慢, 180s
+    let data
+    try {
+      const res = await fetch('/api/second-opinion', { method: 'POST', body: form, signal: ctrl.signal })
+      if (!res.ok) {
+        const detail = await res.json().then(d => d && d.detail).catch(() => '')
+        throw new Error(detail || ('二诊请求失败(' + res.status + ')'))
+      }
+      data = await res.json()
+    } finally {
+      clearTimeout(timer)
+    }
+    soData.value = data
+    if (useVlm && data.vlm_error) {
+      ElMessage.warning('视觉 AI 不可用：' + (data.vlm_error.detail || data.vlm_error.reason))
+    }
+  } catch (e) {
+    ElMessage.error(e.name === 'AbortError' ? '二诊超时(180s)' : (e.message || '二诊失败'))
+  } finally {
+    soLoading.value = false
+  }
+}
+
+// 出现 ✗ 自动跑本地规则二诊（不联网）；外部视觉 AI 必须用户手动开
+async function maybeAutoSecondOpinion(data) {
+  soData.value = null
+  prefillHumanResult(data)
+  if ((data.measures || []).some(m => m.pass === 'fail')) {
+    await requestSecondOpinion(false)
+  }
+}
+
+// ---- 人工确认入库（闭环最后一步：算法 + AI 意见 + 人工判定同一条留档）----
+const humanResult = ref('ok')       // ok / ng，现场语言，不叫 true/false
+const reviewSaving = ref(false)
+const reviewSavedId = ref(0)        // >0 表示当前结果已入库（防重复提交）
+
+// 预填跟随算法结果：有 ✗ 默认 NG，否则 OK；工程师可改
+function prefillHumanResult(data) {
+  reviewSavedId.value = 0
+  humanResult.value = (data.measures || []).some(m => m.pass === 'fail') ? 'ng' : 'ok'
+}
+
+async function submitReview() {
+  if (!result.value || !result.value.measures || !result.value.measures.length) return
+  reviewSaving.value = true
+  try {
+    // 图片：优先上传原图；复核历史样本(无原图 File)时从结果图 dataURL 还原
+    let file = origFile.value
+    if (!file) {
+      const blob = await (await fetch(result.value.image)).blob()
+      file = new File([blob], (result.value.sample || 'review') + '.png',
+                      { type: blob.type || 'image/png' })
+    }
+    const form = new FormData()
+    form.append('file', file)
+    form.append('measures', JSON.stringify(result.value.measures))
+    form.append('article', batchArticle.value || '')
+    form.append('status', result.value.status === 'partial' ? 'ok_no_strands' : result.value.status)
+    form.append('ai_opinion', soData.value ? JSON.stringify(soData.value) : '')
+    form.append('human_result', humanResult.value)
+    const res = await fetch('/api/detection-records', { method: 'POST', body: form })
+    if (!res.ok) {
+      const detail = await res.json().then(d => d && d.detail).catch(() => '')
+      throw new Error(detail || ('入库失败(' + res.status + ')'))
+    }
+    const data = await res.json()
+    reviewSavedId.value = data.id
+    ElMessage.success('人工判定已入库 #' + data.id +
+      (data.algorithm_result !== humanResult.value ? '（与算法不一致，已标记留档）' : ''))
+  } catch (e) {
+    ElMessage.error(e.message || '人工判定入库失败')
+  } finally {
+    reviewSaving.value = false
+    loadRecords()                    // 入库后立即刷新历史列表
+  }
+}
+
+// ---- 历史确认记录（detection_records 表的可视化入口）----
+const records = ref([])
+const recStats = ref({ total: 0, ok: 0, ng: 0, mismatch: 0 })
+const recLoading = ref(false)
+const recDetailVisible = ref(false)
+const recDetail = ref(null)
+
+async function loadRecords() {
+  recLoading.value = true
+  try {
+    const res = await fetch('/api/detection-records?limit=100')
+    if (res.ok) {
+      const data = await res.json()
+      records.value = data.records || []
+      recStats.value = data.stats || recStats.value
+    }
+  } catch (_) { /* 列表加载失败不吵用户, 下次刷新再试 */ }
+  finally { recLoading.value = false }
+}
+
+async function openRecord(id) {
+  recDetail.value = null
+  try {
+    const res = await fetch('/api/detection-records/' + id)
+    if (!res.ok) throw new Error('not found')
+    recDetail.value = await res.json()
+    recDetailVisible.value = true
+  } catch (_) {
+    ElMessage.error('记录读取失败')
+  }
+}
+
+const recordImageUrl = id => '/api/detection-records/' + id + '/image'
+const verdictText = v => (v === 'agree' ? '同意' : v === 'doubt' ? '存疑' : (v || '-'))
+const resultTagType = r => (r === 'ok' ? 'success' : r === 'ng' ? 'danger' : 'info')
+const resultText = r => (r === 'ok' ? 'OK' : r === 'ng' ? 'NG' : '未判')
+const cellOrDash = v => (v === '' || v === null || v === undefined ? '–' : v)
 
 function exportCsv() {
   if (!result.value) return
@@ -265,6 +421,7 @@ async function commitEdit() {
     form.append('file', origFile.value)
     form.append('outer', JSON.stringify(editOuter.value))
     form.append('inner', editInner.value ? JSON.stringify(editInner.value) : '')
+    form.append('article', batchArticle.value || '')
     const res = await fetch('/api/remeasure', { method: 'POST', body: form, signal: ctrl.signal })
     if (!res.ok) {
       const ct = res.headers.get('content-type') || ''
@@ -283,6 +440,7 @@ async function commitEdit() {
     result.value = data
     editOuter.value = clone(data.outer)
     editInner.value = clone(data.inner)
+    maybeAutoSecondOpinion(data)
   } catch (e) {
     editOuter.value = lastGood.value.outer
     editInner.value = lastGood.value.inner
@@ -423,6 +581,8 @@ async function saveToBatch() {
       // 带上当前轮廓, 复核改轮廓后保存能更新 db 里的 outer_json/inner_json
       outer: result.value.outer || null,
       inner: result.value.inner || null,
+      // 图片指纹: 存进库后, 同一张图再次上传会按它复用本次编辑的轮廓
+      image_hash: result.value.image_hash || '',
     }
     if (currentBatchId.value) {
       body.batch_id = currentBatchId.value
@@ -533,7 +693,7 @@ function downloadReport() {
   URL.revokeObjectURL(a.href)
 }
 
-onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); tryRestoreBatch() })
+onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); loadFeatures(); loadRecords(); tryRestoreBatch() })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   if (batchTimer) clearInterval(batchTimer)
@@ -798,11 +958,18 @@ function reviewTagType(status) {
           <template #header>测量数据面板</template>
           <el-empty v-if="!result" description="暂无结果" :image-size="60" />
           <template v-else>
+            <el-alert v-if="result.reused" type="success" :closable="false" show-icon
+                      class="reuse-hint">
+              已复用上次编辑保存的轮廓{{ result.reused.from_batch ? '（来自批次：' + result.reused.from_batch + '）' : '' }}，未重新跑检测
+            </el-alert>
             <el-descriptions :column="1" border size="small">
               <el-descriptions-item label="样本号">{{ result.sample }}</el-descriptions-item>
               <el-descriptions-item v-for="m in result.measures" :key="m.name"
                                     :label="NAME_TEXT[m.name]">
                 <b>{{ fmtValue(m) }}</b>
+                <span v-if="passMark(m)" :class="['pass-mark', passMark(m).cls]">
+                  {{ passMark(m).icon }} {{ passMark(m).text }}
+                </span>
               </el-descriptions-item>
               <el-descriptions-item v-if="result.calibration" label="物理比例尺">
                 <b>{{ result.calibration.mm_per_pixel }} mm/px</b>
@@ -856,6 +1023,83 @@ function reviewTagType(status) {
               </el-button>
             </div>
           </template>
+        </el-card>
+        <el-card v-if="result && result.measures && result.measures.length"
+                 shadow="never" class="so-card">
+          <template #header>
+            <span>AI 复核（第二意见）</span>
+            <el-tag size="small" type="info" class="so-head-tag">建议仅供参考</el-tag>
+          </template>
+          <el-alert type="warning" :closable="false" show-icon class="so-redline">
+            AI 只提供参考建议，<b>不会自动修改 Pass/Fail</b>，最终结果由人工决定
+          </el-alert>
+          <div class="so-controls">
+            <el-switch v-model="vlmEnabled" :disabled="!vlmServerOn" size="small" />
+            <span class="so-switch-label">
+              外部视觉 AI{{ vlmServerOn ? '（发送脱敏图，默认关闭）' : '（服务端未启用）' }}
+            </span>
+            <el-button type="primary" plain size="small" :loading="soLoading"
+                       @click="requestSecondOpinion(vlmEnabled)">二诊</el-button>
+          </div>
+          <p v-if="vlmEnabled && !vlmServerOn" class="so-hint">
+            需在后端 workbench/backend/ai/local.env 设置 CRIMP_VLM_SECOND_OPINION=1 并重启
+          </p>
+          <div v-if="soData" class="so-body">
+            <div class="so-block">
+              <div class="so-block-head">
+                <el-tag :type="soData.local.verdict === 'agree' ? 'success' : 'warning'" size="small">
+                  {{ soData.local.verdict === 'agree' ? '本地规则 · 同意' : '本地规则 · 存疑' }}
+                </el-tag>
+                <span class="so-summary">{{ soData.local.summary }}</span>
+              </div>
+              <ul v-if="soData.local.regions.length" class="so-regions">
+                <li v-for="(r, i) in soData.local.regions" :key="'lr' + i"
+                    :class="'so-r so-r-' + r.level">
+                  <b>{{ r.label }}</b>：{{ r.reason }}
+                </li>
+              </ul>
+              <ul v-if="soData.local.suggestions.length" class="so-sug">
+                <li v-for="(s, i) in soData.local.suggestions" :key="'ls' + i">{{ s }}</li>
+              </ul>
+            </div>
+            <div v-if="soData.vlm" class="so-block so-vlm">
+              <div class="so-block-head">
+                <el-tag :type="soData.vlm.verdict === 'agree' ? 'success' : 'warning'" size="small">
+                  {{ soData.vlm.verdict === 'agree' ? '视觉 AI · 同意' : '视觉 AI · 存疑' }}
+                </el-tag>
+                <span class="so-summary">{{ soData.vlm.model }}</span>
+              </div>
+              <ul v-if="soData.vlm.regions.length" class="so-regions">
+                <li v-for="(r, i) in soData.vlm.regions" :key="'vr' + i" class="so-r so-r-watch">
+                  <b>{{ r.label }}</b>：{{ r.reason }}
+                </li>
+              </ul>
+              <p v-else class="so-hint">模型未指出额外关注区域</p>
+              <ul class="so-sug">
+                <li v-for="(s, i) in soData.vlm.suggestions" :key="'vs' + i">{{ s }}</li>
+              </ul>
+            </div>
+            <el-alert v-if="soData.vlm_error" type="error" :closable="false" show-icon>
+              <template #title>视觉 AI 不可用：{{ soData.vlm_error.detail || soData.vlm_error.reason }}</template>
+            </el-alert>
+          </div>
+          <p v-else class="so-hint">
+            测量出现 ✗ 时自动出本地规则复核；也可随时点「二诊」。打开外部视觉 AI 会发送脱敏后的图片（无文字、无文件名）。
+          </p>
+          <el-divider content-position="left" class="rv-divider">人工确认结果</el-divider>
+          <div class="rv-controls">
+            <el-radio-group v-model="humanResult" size="small" :disabled="reviewSavedId > 0">
+              <el-radio-button value="ok">OK 合格</el-radio-button>
+              <el-radio-button value="ng">NG 不合格</el-radio-button>
+            </el-radio-group>
+            <el-button type="primary" size="small" :loading="reviewSaving"
+                       :disabled="reviewSavedId > 0" @click="submitReview">
+              {{ reviewSavedId > 0 ? '已入库 #' + reviewSavedId : '提交入库' }}
+            </el-button>
+          </div>
+          <p class="so-hint">
+            以人工判定为最终结果入库；算法判定与 AI 意见一并留档，供历史追溯与误判统计。
+          </p>
         </el-card>
         <el-card shadow="never" class="batch-card">
           <template #header>批量检测</template>
@@ -914,6 +1158,150 @@ function reviewTagType(status) {
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- 历史确认记录：人工 OK/NG 留档，供追溯与误判统计 -->
+    <el-card shadow="never" class="records-card">
+      <template #header>
+        <div class="records-head">
+          <span>历史确认记录</span>
+          <el-button size="small" plain :loading="recLoading" @click="loadRecords">刷新</el-button>
+        </div>
+      </template>
+      <div class="rec-stats">
+        <div class="rec-stat"><b>{{ recStats.total }}</b><span>总记录</span></div>
+        <div class="rec-stat st-ok"><b>{{ recStats.ok }}</b><span>人工 OK</span></div>
+        <div class="rec-stat st-ng"><b>{{ recStats.ng }}</b><span>人工 NG</span></div>
+        <div class="rec-stat st-mis"><b>{{ recStats.mismatch }}</b><span>算法被改判</span></div>
+      </div>
+      <el-table :data="records" size="small" stripe v-loading="recLoading"
+                empty-text="还没有人工确认记录" class="rec-table">
+        <el-table-column label="图" width="70">
+          <template #default="{ row }">
+            <el-image v-if="row.has_image" :src="recordImageUrl(row.id)"
+                      :preview-src-list="[recordImageUrl(row.id)]"
+                      preview-teleported fit="cover"
+                      class="rec-thumb" />
+            <span v-else class="rec-no-img">无图</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="id" label="#" width="52" />
+        <el-table-column prop="created_at" label="确认时间" width="160" />
+        <el-table-column prop="article" label="型号" width="110">
+          <template #default="{ row }">{{ row.article || '–' }}</template>
+        </el-table-column>
+        <el-table-column label="Ch" width="72">
+          <template #default="{ row }">{{ cellOrDash(row.ch) }}</template>
+        </el-table-column>
+        <el-table-column label="Cw" width="72">
+          <template #default="{ row }">{{ cellOrDash(row.cw) }}</template>
+        </el-table-column>
+        <el-table-column label="αw" width="64">
+          <template #default="{ row }">{{ cellOrDash(row.aw) }}</template>
+        </el-table-column>
+        <el-table-column label="算法" width="76">
+          <template #default="{ row }">
+            <el-tag :type="resultTagType(row.algorithm_result)" size="small">
+              {{ resultText(row.algorithm_result) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="人工最终" width="84">
+          <template #default="{ row }">
+            <el-tag :type="resultTagType(row.human_result)" size="small" effect="dark">
+              {{ resultText(row.human_result) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="改判" width="70">
+          <template #default="{ row }">
+            <el-tag v-if="row.mismatch" type="warning" size="small">不一致</el-tag>
+            <span v-else class="rec-same">一致</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="80">
+          <template #default="{ row }">
+            <el-button size="small" link type="primary" @click="openRecord(row.id)">详情</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <!-- 确认记录详情：测量值 + 当时的 AI 意见（只读回看，不可改判） -->
+    <el-dialog v-model="recDetailVisible" title="确认记录详情" width="720px">
+      <div v-if="recDetail" class="rec-detail">
+        <div class="rec-detail-head">
+          <el-image v-if="recDetail.has_image" :src="recordImageUrl(recDetail.id)"
+                    :preview-src-list="[recordImageUrl(recDetail.id)]"
+                    preview-teleported fit="contain" class="rec-detail-img" />
+          <el-descriptions :column="1" border size="small" class="rec-detail-meta">
+            <el-descriptions-item label="编号">#{{ recDetail.id }}</el-descriptions-item>
+            <el-descriptions-item label="确认时间">{{ recDetail.created_at }}</el-descriptions-item>
+            <el-descriptions-item label="型号">{{ recDetail.article || '–' }}</el-descriptions-item>
+            <el-descriptions-item label="算法判定">
+              <el-tag :type="resultTagType(recDetail.algorithm_result)" size="small">
+                {{ resultText(recDetail.algorithm_result) }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="人工最终">
+              <el-tag :type="resultTagType(recDetail.human_result)" size="small" effect="dark">
+                {{ resultText(recDetail.human_result) }}
+              </el-tag>
+              <el-tag v-if="recDetail.mismatch" type="warning" size="small" class="rec-mis-tag">
+                与算法不一致
+              </el-tag>
+            </el-descriptions-item>
+          </el-descriptions>
+        </div>
+        <el-table :data="recDetail.measures" size="small" border class="rec-detail-table">
+          <el-table-column prop="name" label="指标" width="90" />
+          <el-table-column label="数值" width="120">
+            <template #default="{ row }">
+              {{ row.value === null || row.value === undefined ? 'N/A' : row.value + ' ' + row.unit }}
+            </template>
+          </el-table-column>
+          <el-table-column label="当时判定">
+            <template #default="{ row }">
+              <el-tag v-if="row.pass === 'pass'" type="success" size="small">合格</el-tag>
+              <el-tag v-else-if="row.pass === 'fail'" type="danger" size="small">不合格</el-tag>
+              <span v-else>未判</span>
+            </template>
+          </el-table-column>
+        </el-table>
+        <template v-if="recDetail.ai_opinion_obj">
+          <el-divider content-position="left">当时的 AI 复核意见（仅留档）</el-divider>
+          <div v-if="recDetail.ai_opinion_obj.local" class="so-block">
+            <div class="so-block-head">
+              <el-tag :type="recDetail.ai_opinion_obj.local.verdict === 'agree' ? 'success' : 'warning'" size="small">
+                本地规则 · {{ verdictText(recDetail.ai_opinion_obj.local.verdict) }}
+              </el-tag>
+              <span class="so-summary">{{ recDetail.ai_opinion_obj.local.summary }}</span>
+            </div>
+            <ul v-if="recDetail.ai_opinion_obj.local.regions && recDetail.ai_opinion_obj.local.regions.length"
+                class="so-regions">
+              <li v-for="(r, i) in recDetail.ai_opinion_obj.local.regions" :key="'r' + i"
+                  :class="'so-r so-r-' + r.level"><b>{{ r.label }}</b>：{{ r.reason }}</li>
+            </ul>
+          </div>
+          <div v-if="recDetail.ai_opinion_obj.vlm" class="so-block so-vlm">
+            <div class="so-block-head">
+              <el-tag :type="recDetail.ai_opinion_obj.vlm.verdict === 'agree' ? 'success' : 'warning'" size="small">
+                视觉 AI · {{ verdictText(recDetail.ai_opinion_obj.vlm.verdict) }}
+              </el-tag>
+              <span class="so-summary">{{ recDetail.ai_opinion_obj.vlm.model }}</span>
+            </div>
+            <ul v-if="recDetail.ai_opinion_obj.vlm.regions && recDetail.ai_opinion_obj.vlm.regions.length"
+                class="so-regions">
+              <li v-for="(r, i) in recDetail.ai_opinion_obj.vlm.regions" :key="'v' + i" class="so-r so-r-watch">
+                <b>{{ r.label }}</b>：{{ r.reason }}
+              </li>
+            </ul>
+          </div>
+        </template>
+        <el-alert v-else type="info" :closable="false" show-icon class="rec-no-ai">
+          确认时未运行 AI 二诊，无 AI 意见留档
+        </el-alert>
+      </div>
+    </el-dialog>
 
     <!-- AI 问答抽屉 -->
     <el-drawer v-model="aiDrawer" title="AI 质量问答 & 诊断报告" direction="rtl" size="460px">
@@ -1052,7 +1440,54 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .edit-btn { width: 100%; margin-top: 12px; }
 .edit-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
 .calib-hint { color: #8b93a7; font-size: 11px; margin-left: 6px; }
+
+/* B4 二诊：测量值上的 ✔/✗ 与右侧 AI 复核区 */
+.pass-mark { margin-left: 6px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pass-mark.mk-pass { color: #23a55a; }
+.pass-mark.mk-fail { color: #e53935; }
+.reuse-hint { margin-bottom: 10px; }
+.so-card { margin-top: 12px; }
+.so-head-tag { margin-left: 8px; }
+.so-redline { margin-bottom: 10px; }
+.so-controls { display: flex; align-items: center; gap: 8px; }
+.so-switch-label { font-size: 12px; color: #606266; flex: 1; }
+.so-hint { color: #909399; font-size: 12px; line-height: 1.6; margin: 8px 0 0; }
+.so-body { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.so-block { border: 1px solid #ebeef5; border-radius: 6px; padding: 8px 10px; background: #fafbfc; }
+.so-vlm { border-color: #d9ecff; background: #f4f9ff; }
+.so-block-head { display: flex; align-items: center; gap: 8px; }
+.so-summary { font-size: 12px; color: #303133; }
+.so-regions { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; color: #303133; }
+.so-r-fail { color: #e53935; }
+.so-r-watch { color: #b26a00; }
+.so-r-missing { color: #909399; }
+.so-sug { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; color: #4c4d4f; }
+/* 人工确认入库（B4 闭环最后一步） */
+.rv-divider { margin: 14px 0 10px; }
+.rv-controls { display: flex; align-items: center; gap: 10px; }
 .batch-card { margin-top: 12px; }
+
+/* ---- 历史确认记录 ---- */
+.records-card { margin-top: 16px; }
+.records-head { display: flex; align-items: center; justify-content: space-between; }
+.rec-stats { display: flex; gap: 12px; margin-bottom: 12px; }
+.rec-stat { flex: 1; border: 1px solid #ebeef5; border-radius: 8px; padding: 10px 14px;
+            display: flex; flex-direction: column; gap: 2px; background: #fafbfc; }
+.rec-stat b { font-size: 22px; line-height: 1.2; }
+.rec-stat span { font-size: 12px; color: #909399; }
+.rec-stat.st-ok b { color: #23a55a; }
+.rec-stat.st-ng b { color: #e53935; }
+.rec-stat.st-mis b { color: #b26a00; }
+.rec-table { width: 100%; }
+.rec-thumb { width: 54px; height: 40px; border-radius: 4px; cursor: zoom-in; }
+.rec-no-img { color: #c0c4cc; font-size: 12px; }
+.rec-same { color: #909399; font-size: 12px; }
+.rec-detail-head { display: flex; gap: 14px; margin-bottom: 12px; }
+.rec-detail-img { width: 320px; max-height: 240px; border-radius: 6px; border: 1px solid #ebeef5; }
+.rec-detail-meta { flex: 1; }
+.rec-mis-tag { margin-left: 8px; }
+.rec-detail-table { margin-bottom: 4px; }
+.rec-no-ai { margin-top: 8px; }
 .batch-btn { width: 100%; margin-top: 10px; }
 .article-row { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
 .article-select { flex: 1; min-width: 0; }
