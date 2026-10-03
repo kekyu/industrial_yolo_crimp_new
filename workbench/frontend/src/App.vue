@@ -1,6 +1,9 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+
+// 数据面板图表组件：按需懒加载, echarts 单独分包, 不拖慢首屏
+const StatsPanel = defineAsyncComponent(() => import('./components/StatsPanel.vue'))
 
 const analyzing = ref(false)
 const result = ref(null)        // {sample, image, measures, status, time_cost, error, outer, inner}
@@ -105,7 +108,46 @@ async function loadFeatures() {
   } catch (_) { /* 按未启用处理 */ }
 }
 
+// ---- 仪器风三段式布局：侧边导航切换 + 顶栏状态灯 + 底部结果条 ----
+const activeNav = ref('single')    // single | batch | history | data | stats
+const sysOnline = ref(false)
+const statsData = ref(null)        // GET /api/stats/dashboard 聚合数据
+function switchNav(name) {
+  activeNav.value = name
+  if (name === 'history') loadRecords()
+  if (name === 'stats') loadStats()
+}
+async function loadStats() {
+  try {
+    const res = await fetch('/api/stats/dashboard')
+    if (res.ok) statsData.value = await res.json()
+  } catch (_) { /* 面板保持旧数据或空 */ }
+}
+async function loadHealth() {
+  try {
+    const res = await fetch('/api/health')
+    sysOnline.value = res.ok
+  } catch (_) { sysOnline.value = false }
+}
+const mmap = computed(() =>
+  Object.fromEntries((result.value?.measures || []).map(x => [x.name, x])))
+const fmtVal = n => {
+  const m = mmap.value[n]
+  if (!m || m.value === null || m.value === undefined) return '–'
+  return m.value + (m.unit || '')
+}
+const overallText = computed(() => {
+  const ms = result.value?.measures || []
+  if (!ms.length) return '–'
+  return ms.some(x => x.pass === 'fail') ? 'NG'
+       : ms.some(x => x.pass === 'pass') ? 'PASS' : '–'
+})
+const overallCls = computed(() =>
+  (overallText.value === 'PASS' ? 'rb-ok'
+   : overallText.value === 'NG' ? 'rb-ng' : ''))
+
 function passMark(m) {
+  if (!m || !m.pass) return null
   if (m.pass === 'pass') return { icon: '✔', cls: 'mk-pass', text: '合格' }
   if (m.pass === 'fail') return { icon: '✗', cls: 'mk-fail', text: '不合格' }
   return null
@@ -693,7 +735,7 @@ function downloadReport() {
   URL.revokeObjectURL(a.href)
 }
 
-onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); loadFeatures(); loadRecords(); tryRestoreBatch() })
+onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); loadFeatures(); loadRecords(); loadHealth(); loadStats(); tryRestoreBatch() })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   if (batchTimer) clearInterval(batchTimer)
@@ -892,23 +934,24 @@ function reviewTagType(status) {
 <template>
   <div class="page">
     <header class="topbar">
-      <h1>CrimpVision 压接智检工作台</h1>
-      <div class="top-actions">
-        <el-radio-group v-model="imgsz" size="small">
-          <el-radio-button :value="640">快 (imgsz 640)</el-radio-button>
-          <el-radio-button :value="1024">细 (imgsz 1024)</el-radio-button>
+      <div class="brand">
+        <div class="brand-main"><span class="brand-logo">◈</span>CrimpVision</div>
+        <div class="brand-sub">PRECISION CRIMP INSPECTION SYSTEM</div>
+      </div>
+      <div class="status-cluster">
+        <el-radio-group v-model="imgsz" size="small" class="imgsz-toggle">
+          <el-radio-button :value="640">快</el-radio-button>
+          <el-radio-button :value="1024">细</el-radio-button>
         </el-radio-group>
-        <el-upload drag :auto-upload="false" :show-file-list="false"
-                   accept=".jpg,.jpeg,.png,.bmp" :on-change="onFileChange"
-                   :disabled="analyzing || editing">
-          <el-button type="primary" :loading="analyzing">
-            {{ analyzing ? '检测中…' : '上传图片检测' }}
-          </el-button>
-        </el-upload>
-        <el-button type="success" @click="aiDrawer = true">
+        <span class="status-chip" :class="sysOnline ? 'on' : 'off'">
+          <i class="dot"></i>{{ sysOnline ? 'SYSTEM ONLINE' : 'SYSTEM OFFLINE' }}
+        </span>
+        <span class="status-chip"><i class="dot model"></i>YOLO SEG</span>
+        <span class="status-chip" :class="aiConfigOk ? 'on' : 'off'">
+          <i class="dot"></i>AI COPILOT{{ aiConfigOk ? '' : ' 无密钥' }}
+        </span>
+        <el-button type="primary" plain class="ai-quick" @click="switchNav('data')">
           AI 问答 / 报告
-          <el-tag v-if="aiConfigOk" type="success" size="small" style="margin-left:4px">已配置</el-tag>
-          <el-tag v-else type="info" size="small" style="margin-left:4px">无密钥</el-tag>
         </el-button>
       </div>
     </header>
@@ -916,8 +959,29 @@ function reviewTagType(status) {
     <el-alert v-if="errorMsg" :title="errorMsg" type="error" show-icon closable
               @close="errorMsg = ''" class="err" />
 
-    <el-row :gutter="16" class="main">
-      <el-col :span="16">
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="side-label">检测工作台</div>
+        <div class="nav-item" :class="{ active: activeNav === 'single' }" @click="switchNav('single')">单图检测</div>
+        <div class="nav-item" :class="{ active: activeNav === 'batch' }" @click="switchNav('batch')">批量检测</div>
+        <div class="nav-item" :class="{ active: activeNav === 'history' }" @click="switchNav('history')">历史记录</div>
+        <div class="nav-item" :class="{ active: activeNav === 'stats' }" @click="switchNav('stats')">数据面板</div>
+        <div class="nav-item" :class="{ active: activeNav === 'data' }" @click="switchNav('data')">数据管理</div>
+      </aside>
+      <main class="content">
+        <section v-show="activeNav === 'single'" class="view">
+          <div class="toolbar">
+            <el-upload drag :auto-upload="false" :show-file-list="false"
+                       accept=".jpg,.jpeg,.png,.bmp" :on-change="onFileChange"
+                       :disabled="analyzing || editing">
+              <el-button type="primary" :loading="analyzing">
+                {{ analyzing ? '检测中…' : '上传图片检测' }}
+              </el-button>
+            </el-upload>
+            <span class="toolbar-hint">上传压接截面原图 → 自动完成 YOLO 检测、尺寸测量与 AI 复核</span>
+          </div>
+          <el-row :gutter="16" class="main">
+            <el-col :span="16">
         <el-card shadow="never" class="img-card" v-loading="analyzing"
                  element-loading-text="检测中(约 10 秒)…">
           <!-- 编辑模式: 原图 + SVG 叠加层, 整体缩放(滚轮/按钮), 空白处拖动平移 -->
@@ -949,46 +1013,67 @@ function reviewTagType(status) {
           </div>
           <template v-else>
             <el-image v-if="result" :src="result.image" fit="contain" class="result-img" />
-            <el-empty v-else description="上传一张压接截面原图开始检测" />
+            <!-- 空态: 整块虚线拖拽区(可点击选图, 可拖图), 替代原来单薄的小 empty -->
+            <el-upload v-else drag class="empty-drop" :auto-upload="false"
+                       :show-file-list="false" accept=".jpg,.jpeg,.png,.bmp"
+                       :on-change="onFileChange" :disabled="analyzing || editing">
+              <div class="empty-inner">
+                <svg class="empty-icon" viewBox="0 0 64 64" width="58" height="58" fill="none">
+                  <path d="M32 10 L32 38 M22 27 L32 38 L42 27" stroke="#1d63e0" stroke-width="3.5"
+                        stroke-linecap="round" stroke-linejoin="round" />
+                  <rect x="10" y="42" width="44" height="10" rx="4" stroke="#1d63e0"
+                        stroke-width="3" fill="#e8f0fe" />
+                </svg>
+                <div class="empty-title">拖拽压接截面原图到此处，或点击选择</div>
+                <div class="empty-sub">支持 JPG / PNG / BMP · 自动完成 YOLO 检测 → 尺寸测量 → AI 复核</div>
+                <div class="empty-steps">
+                  <span class="empty-step">① 上传原图</span>
+                  <span class="empty-step">② 轮廓检出</span>
+                  <span class="empty-step">③ 尺寸测量</span>
+                  <span class="empty-step">④ AI 复核 · 人工确认</span>
+                </div>
+              </div>
+            </el-upload>
           </template>
         </el-card>
       </el-col>
       <el-col :span="8">
-        <el-card shadow="never">
-          <template #header>测量数据面板</template>
+        <el-card shadow="never" class="measure-card">
+          <template #header>
+            <div class="measure-head">
+              <span>测量结果</span>
+              <span class="measure-sub">MEASUREMENT RESULT</span>
+            </div>
+          </template>
           <el-empty v-if="!result" description="暂无结果" :image-size="60" />
           <template v-else>
             <el-alert v-if="result.reused" type="success" :closable="false" show-icon
                       class="reuse-hint">
               已复用上次编辑保存的轮廓{{ result.reused.from_batch ? '（来自批次：' + result.reused.from_batch + '）' : '' }}，未重新跑检测
             </el-alert>
-            <el-descriptions :column="1" border size="small">
-              <el-descriptions-item label="样本号">{{ result.sample }}</el-descriptions-item>
-              <el-descriptions-item v-for="m in result.measures" :key="m.name"
-                                    :label="NAME_TEXT[m.name]">
-                <b>{{ fmtValue(m) }}</b>
-                <span v-if="passMark(m)" :class="['pass-mark', passMark(m).cls]">
-                  {{ passMark(m).icon }} {{ passMark(m).text }}
+            <div class="m-head">
+              <span class="sample-id">{{ result.sample }}</span>
+              <el-tag :type="result.status === 'ok' ? 'success' : 'warning'" size="small">{{ result.status }}</el-tag>
+            </div>
+            <div class="m-grid">
+              <div class="m-cell" v-for="n in ['Ch', 'Cw', 'αw', 'La', 'Bt']" :key="n">
+                <span class="m-name">{{ NAME_TEXT[n] }}</span>
+                <b class="m-val">{{ fmtVal(n) }}</b>
+                <span v-if="passMark(mmap[n])" :class="['pass-mark', passMark(mmap[n]).cls]">
+                  {{ passMark(mmap[n]).icon }} {{ passMark(mmap[n]).text }}
                 </span>
-              </el-descriptions-item>
-              <el-descriptions-item v-if="result.calibration" label="物理比例尺">
-                <b>{{ result.calibration.mm_per_pixel }} mm/px</b>
-                <span class="calib-hint">
-                  (本图 Bt {{ result.calibration.bt_px }}px → {{ result.calibration.base_mm }}mm)
-                </span>
-              </el-descriptions-item>
-              <el-descriptions-item v-else label="物理比例尺">
-                <el-tag type="info" size="small">未标定, 长度项为像素</el-tag>
-              </el-descriptions-item>
-              <el-descriptions-item label="状态">
-                <el-tag :type="result.status === 'ok' ? 'success' : 'warning'" size="small">
-                  {{ result.status }}
-                </el-tag>
-              </el-descriptions-item>
-              <el-descriptions-item label="耗时">
-                检测 {{ result.time_cost.detect_s }}s · 测量 {{ result.time_cost.measure_s }}s
-              </el-descriptions-item>
-            </el-descriptions>
+              </div>
+              <div class="m-cell m-status">
+                <span class="m-name">状态</span>
+                <b class="m-val" :class="overallCls">{{ overallText }}</b>
+              </div>
+            </div>
+            <div class="m-meta">
+              <span v-if="result.calibration">比例尺 {{ result.calibration.mm_per_pixel }} mm/px
+                (本图 Bt {{ result.calibration.bt_px }}px → {{ result.calibration.base_mm }}mm)</span>
+              <el-tag v-else type="info" size="small">未标定, 长度项为像素</el-tag>
+              <span>耗时 检测 {{ result.time_cost.detect_s }}s · 测量 {{ result.time_cost.measure_s }}s</span>
+            </div>
             <p v-if="result.status === 'geometry_error'" class="err-text">
               几何失败:{{ result.error }}
             </p>
@@ -1101,65 +1186,71 @@ function reviewTagType(status) {
             以人工判定为最终结果入库；算法判定与 AI 意见一并留档，供历史追溯与误判统计。
           </p>
         </el-card>
-        <el-card shadow="never" class="batch-card">
-          <template #header>批量检测</template>
-          <el-input v-model="batchFolder" placeholder="文件夹路径, 如 C:\工业图片\样张"
-                    clearable :disabled="batchBusy" />
-          <div class="article-row">
-            <el-select v-model="batchArticle" class="article-select"
-                       placeholder="端子型号（按规格限值判定，可选）"
-                       clearable filterable allow-create default-first-option
-                       size="small" :disabled="batchBusy">
-              <el-option v-for="c in ruleCards" :key="c.article"
-                         :label="c.article + (c.limits_ready ? '' : '（限值未就绪）')"
-                         :value="c.article" :disabled="!c.limits_ready" />
-            </el-select>
-            <el-upload :show-file-list="false" :auto-upload="true"
-                       :http-request="uploadRuleCard"
-                       accept=".jpg,.jpeg,.png,.bmp" :disabled="batchBusy">
-              <el-button size="small" :loading="uploadingCard">上传规格书</el-button>
-            </el-upload>
-          </div>
-          <el-button type="primary" class="batch-btn" :loading="batchBusy"
-                     :disabled="batchBusy" @click="startBatch">批量检测</el-button>
-          <el-progress v-if="batch" class="batch-progress"
-                       :percentage="batch.total ? Math.round(batch.done / batch.total * 100) : 0"
-                       :status="batch.finished ? 'success' : undefined" />
-          <p v-if="batch && !batch.finished" class="edit-hint">
-            当前:{{ batch.current }} · {{ batch.done }}/{{ batch.total }}
-          </p>
-          <el-alert v-if="batch && batch.finished" type="success" show-icon :closable="false"
-                    class="batch-ok">
-            <template #title>
-              完成 {{ batch.done }}/{{ batch.total }} 张,结果已导出到新文件夹:
-            </template>
-            <p class="batch-path">{{ batch.output_dir }}</p>
-            <p class="edit-hint">
-              结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里 ·
-              判定限值：{{ batch.article || '全局默认' }}
-            </p>
-            <el-button v-if="batch.db_batch_id" type="primary" :loading="reportLoading"
-                       class="batch-report-btn" @click="generateBatchReport">
-              一键生成 AI 文档
-            </el-button>
-            <div v-else class="edit-hint" style="color:#e6a23c">
-              批次未入库,无法生成 AI 文档
-              <div v-if="batch.db_error" class="db-error-detail">
-                原因：{{ batch.db_error }}
-              </div>
-            </div>
-            <el-button type="warning" plain class="batch-report-btn"
-                       @click="openBatchReview">
-              逐张复核（改轮廓）
-            </el-button>
-          </el-alert>
-          <el-alert v-if="batchError" :title="batchError" type="error" show-icon closable
-                    @close="batchError = ''" class="batch-err" />
-        </el-card>
       </el-col>
     </el-row>
+        </section>
 
-    <!-- 历史确认记录：人工 OK/NG 留档，供追溯与误判统计 -->
+        <!-- 批量检测 -->
+        <section v-show="activeNav === 'batch'" class="view">
+          <el-card shadow="never" class="batch-card">
+            <template #header>批量检测</template>
+            <el-input v-model="batchFolder" placeholder="文件夹路径, 如 C:\工业图片\样张"
+                      clearable :disabled="batchBusy" />
+            <div class="article-row">
+              <el-select v-model="batchArticle" class="article-select"
+                         placeholder="端子型号（按规格限值判定，可选）"
+                         clearable filterable allow-create default-first-option
+                         size="small" :disabled="batchBusy">
+                <el-option v-for="c in ruleCards" :key="c.article"
+                           :label="c.article + (c.limits_ready ? '' : '（限值未就绪）')"
+                           :value="c.article" :disabled="!c.limits_ready" />
+              </el-select>
+              <el-upload :show-file-list="false" :auto-upload="true"
+                         :http-request="uploadRuleCard"
+                         accept=".jpg,.jpeg,.png,.bmp" :disabled="batchBusy">
+                <el-button size="small" :loading="uploadingCard">上传规格书</el-button>
+              </el-upload>
+            </div>
+            <el-button type="primary" class="batch-btn" :loading="batchBusy"
+                       :disabled="batchBusy" @click="startBatch">批量检测</el-button>
+            <el-progress v-if="batch" class="batch-progress"
+                         :percentage="batch.total ? Math.round(batch.done / batch.total * 100) : 0"
+                         :status="batch.finished ? 'success' : undefined" />
+            <p v-if="batch && !batch.finished" class="edit-hint">
+              当前:{{ batch.current }} · {{ batch.done }}/{{ batch.total }}
+            </p>
+            <el-alert v-if="batch && batch.finished" type="success" show-icon :closable="false"
+                      class="batch-ok">
+              <template #title>
+                完成 {{ batch.done }}/{{ batch.total }} 张,结果已导出到新文件夹:
+              </template>
+              <p class="batch-path">{{ batch.output_dir }}</p>
+              <p class="edit-hint">
+                结果图 + 汇总 CSV({{ 'measure' }})都在该文件夹里 ·
+                判定限值：{{ batch.article || '全局默认' }}
+              </p>
+              <el-button v-if="batch.db_batch_id" type="primary" :loading="reportLoading"
+                         class="batch-report-btn" @click="generateBatchReport">
+                一键生成 AI 文档
+              </el-button>
+              <div v-else class="edit-hint" style="color:#e6a23c">
+                批次未入库,无法生成 AI 文档
+                <div v-if="batch.db_error" class="db-error-detail">
+                  原因：{{ batch.db_error }}
+                </div>
+              </div>
+              <el-button type="warning" plain class="batch-report-btn"
+                         @click="openBatchReview">
+                逐张复核（改轮廓）
+              </el-button>
+            </el-alert>
+            <el-alert v-if="batchError" :title="batchError" type="error" show-icon closable
+                      @close="batchError = ''" class="batch-err" />
+          </el-card>
+        </section>
+
+        <!-- 历史记录 -->
+        <section v-show="activeNav === 'history'" class="view">
     <el-card shadow="never" class="records-card">
       <template #header>
         <div class="records-head">
@@ -1225,6 +1316,131 @@ function reviewTagType(status) {
         </el-table-column>
       </el-table>
     </el-card>
+        </section>
+
+        <!-- 数据面板 -->
+        <section v-show="activeNav === 'stats'" class="view">
+          <div class="stats-title">
+            <span class="stats-title-main">数据面板</span>
+            <span class="stats-title-sub">DATA DASHBOARD</span>
+            <el-button size="small" plain class="stats-refresh" @click="loadStats">
+              刷新
+            </el-button>
+          </div>
+          <StatsPanel v-if="statsData" :stats="statsData" />
+          <el-empty v-else description="暂无统计数据，先跑一次检测并人工确认" />
+        </section>
+
+        <!-- 数据管理 -->
+        <section v-show="activeNav === 'data'" class="view">
+          <el-row :gutter="16">
+            <el-col :span="9">
+              <el-card shadow="never">
+                <template #header>规格书管理</template>
+                <el-upload :show-file-list="false" :auto-upload="true"
+                           :http-request="uploadRuleCard"
+                           accept=".jpg,.jpeg,.png,.bmp" :disabled="batchBusy">
+                  <el-button :loading="uploadingCard">上传规格书（自动建档 + 生成限值）</el-button>
+                </el-upload>
+                <p class="ai-hint">支持 型号名.jpg/png；上传后自动识别限值，批量检测中可选该型号</p>
+                <ul v-if="ruleCards.length" class="rc-list">
+                  <li v-for="c in ruleCards" :key="c.article" class="rc-item">
+                    <span class="rc-name">{{ c.article }}</span>
+                    <el-tag :type="c.limits_ready ? 'success' : 'warning'" size="small">
+                      {{ c.limits_ready ? '限值就绪' : '限值未就绪' }}
+                    </el-tag>
+                  </li>
+                </ul>
+                <p v-else class="empty-hint">还没有规格书卡片</p>
+              </el-card>
+            </el-col>
+            <el-col :span="15">
+              <el-card shadow="never" class="data-ai-card">
+                <template #header>AI 质量问答 & 诊断报告</template>
+                <div class="ai-panel">
+                  <div class="ai-section">
+                    <div class="ai-label">当前批次</div>
+                    <el-select v-model="currentBatchId" placeholder="选择批次" clearable size="small"
+                               style="width:100%" @change="chatMessages = []">
+                      <el-option v-for="b in batches" :key="b.id"
+                                 :label="b.name + ' (' + b.sample_count + '样)'" :value="b.id" />
+                    </el-select>
+                    <el-button type="primary" size="small" class="report-btn"
+                               :loading="reportLoading" @click="generateReport"
+                               :disabled="!currentBatchId">
+                      生成诊断报告
+                    </el-button>
+                  </div>
+
+                  <div class="ai-section">
+                    <div class="ai-label">
+                      批次管理 <span class="batch-count">（{{ batches.length }} 批）</span>
+                    </div>
+                    <div v-if="!batches.length" class="empty-hint">尚无入库批次</div>
+                    <ul v-else class="batch-list">
+                      <li v-for="b in batches" :key="b.id" class="batch-item">
+                        <div class="batch-item-info">
+                          <div class="batch-item-name" :title="b.name">{{ b.name }}</div>
+                          <div class="batch-item-meta">{{ b.sample_count }} 样 · {{ b.created_at }}</div>
+                        </div>
+                        <el-button type="warning" size="small" plain
+                                   :disabled="!b.sample_count"
+                                   @click="openDbBatchReview(b.id, b.name)">复核</el-button>
+                        <el-popconfirm title="确认删除？该批次的样本/指标/报告都会一起删掉，不可恢复"
+                                       confirm-button-text="删除" cancel-button-text="取消"
+                                       confirm-button-type="danger" width="240"
+                                       @confirm="deleteBatch(b.id, b.name)">
+                          <template #reference>
+                            <el-button type="danger" size="small" plain>删除</el-button>
+                          </template>
+                        </el-popconfirm>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <el-divider />
+
+                  <div class="chat-area">
+                    <div v-for="(msg, i) in chatMessages" :key="i"
+                         :class="['chat-msg', msg.role]">
+                      <div class="chat-bubble">{{ msg.content }}</div>
+                    </div>
+                    <div v-if="chatBusy" class="chat-msg assistant">
+                      <div class="chat-bubble">思考中…</div>
+                    </div>
+                  </div>
+
+                  <div class="chat-input-row">
+                    <el-input v-model="chatInput" placeholder="问：这批哪些超标？/ CWM 中位数多少？"
+                              size="large" @keyup.enter="sendChat" :disabled="chatBusy" />
+                    <el-button type="primary" size="large" @click="sendChat" :loading="chatBusy">
+                      发送
+                    </el-button>
+                  </div>
+                  <p class="ai-hint">
+                    数字由程序写入，AI 只做定性分析；无密钥时走关键词查询。
+                  </p>
+                </div>
+              </el-card>
+            </el-col>
+          </el-row>
+        </section>
+      </main>
+    </div>
+
+    <!-- 底部结果条 -->
+    <footer class="result-bar">
+      <div class="rb-label">检测结果</div>
+      <div class="rb-cell" v-for="n in ['Ch', 'Cw', 'αw', 'La', 'Bt']" :key="n">
+        <span class="rb-name">{{ n }}</span>
+        <b class="rb-val">{{ fmtVal(n) }}</b>
+        <span v-if="passMark(mmap[n])" :class="['pass-mark', passMark(mmap[n]).cls]">{{ passMark(mmap[n]).icon }}</span>
+      </div>
+      <div class="rb-cell rb-status">
+        <span class="rb-name">状态</span>
+        <b class="rb-val" :class="overallCls">{{ overallText }}</b>
+      </div>
+    </footer>
 
     <!-- 确认记录详情：测量值 + 当时的 AI 意见（只读回看，不可改判） -->
     <el-dialog v-model="recDetailVisible" title="确认记录详情" width="720px">
@@ -1303,74 +1519,6 @@ function reviewTagType(status) {
       </div>
     </el-dialog>
 
-    <!-- AI 问答抽屉 -->
-    <el-drawer v-model="aiDrawer" title="AI 质量问答 & 诊断报告" direction="rtl" size="460px">
-      <div class="ai-panel">
-        <div class="ai-section">
-          <div class="ai-label">当前批次</div>
-          <el-select v-model="currentBatchId" placeholder="选择批次" clearable size="small"
-                     style="width:100%" @change="chatMessages = []">
-            <el-option v-for="b in batches" :key="b.id"
-                       :label="b.name + ' (' + b.sample_count + '样)'" :value="b.id" />
-          </el-select>
-          <el-button type="primary" size="small" class="report-btn"
-                     :loading="reportLoading" @click="generateReport"
-                     :disabled="!currentBatchId">
-            生成诊断报告
-          </el-button>
-        </div>
-
-        <div class="ai-section">
-          <div class="ai-label">
-            批次管理 <span class="batch-count">（{{ batches.length }} 批）</span>
-          </div>
-          <div v-if="!batches.length" class="empty-hint">尚无入库批次</div>
-          <ul v-else class="batch-list">
-            <li v-for="b in batches" :key="b.id" class="batch-item">
-              <div class="batch-item-info">
-                <div class="batch-item-name" :title="b.name">{{ b.name }}</div>
-                <div class="batch-item-meta">{{ b.sample_count }} 样 · {{ b.created_at }}</div>
-              </div>
-              <el-button type="warning" size="small" plain
-                         :disabled="!b.sample_count"
-                         @click="openDbBatchReview(b.id, b.name)">复核</el-button>
-              <el-popconfirm title="确认删除？该批次的样本/指标/报告都会一起删掉，不可恢复"
-                             confirm-button-text="删除" cancel-button-text="取消"
-                             confirm-button-type="danger" width="240"
-                             @confirm="deleteBatch(b.id, b.name)">
-                <template #reference>
-                  <el-button type="danger" size="small" plain>删除</el-button>
-                </template>
-              </el-popconfirm>
-            </li>
-          </ul>
-        </div>
-
-        <el-divider />
-
-        <div class="chat-area">
-          <div v-for="(msg, i) in chatMessages" :key="i"
-               :class="['chat-msg', msg.role]">
-            <div class="chat-bubble">{{ msg.content }}</div>
-          </div>
-          <div v-if="chatBusy" class="chat-msg assistant">
-            <div class="chat-bubble">思考中…</div>
-          </div>
-        </div>
-
-        <div class="chat-input-row">
-          <el-input v-model="chatInput" placeholder="问：这批哪些超标？/ CWM 中位数多少？"
-                    size="large" @keyup.enter="sendChat" :disabled="chatBusy" />
-          <el-button type="primary" size="large" @click="sendChat" :loading="chatBusy">
-            发送
-          </el-button>
-        </div>
-        <p class="ai-hint">
-          数字由程序写入，AI 只做定性分析；无密钥时走关键词查询。
-        </p>
-      </div>
-    </el-drawer>
-
     <!-- 逐张复核: 列出本批所有图, 点某张调出原图+轮廓到主区编辑 -->
     <el-dialog v-model="reviewOpen" title="逐张复核 — 点某张调出编辑" width="60%" top="8vh">
       <template #footer>
@@ -1407,16 +1555,132 @@ function reviewTagType(status) {
 </template>
 
 <style scoped>
-.page { padding: 16px 24px; background: #10141c; min-height: 100vh; }
-.topbar { display: flex; justify-content: space-between; align-items: center; }
-h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
-.top-actions { display: flex; gap: 12px; align-items: center; }
+.page { padding: 14px 20px; background: #eef1f5; min-height: 100vh; }
+
+/* ---- 顶栏：深蓝仪器面板 + 状态灯 ---- */
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  background: linear-gradient(180deg, #12294d, #0e1f3d);
+  color: #e8ecf4; padding: 12px 20px; border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(10, 25, 47, 0.35);
+}
+.brand { display: flex; flex-direction: column; gap: 2px; }
+.brand-main { font-size: 22px; font-weight: 800; letter-spacing: 1px; color: #fff; }
+.brand-logo { color: #4d8dff; margin-right: 6px; }
+.brand-sub { font-size: 11px; color: #8fa8cc; letter-spacing: 2px; }
+.status-cluster { display: flex; gap: 10px; align-items: center; }
+.imgsz-toggle { margin-right: 4px; }
+.status-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11px; letter-spacing: 1px; color: #b9c8e0;
+  border: 1px solid #2a4370; border-radius: 20px; padding: 3px 10px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.status-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: #f0563d; }
+.status-chip.on .dot { background: #2ed573; box-shadow: 0 0 6px #2ed573; }
+.status-chip .dot.model { background: #4d8dff; box-shadow: 0 0 6px #4d8dff; }
+.ai-quick { margin-left: 6px; }
 .err { margin: 12px 0; }
-.main { margin-top: 12px; }
+
+/* ---- 三段式布局：侧边导航 + 主内容 ---- */
+.layout { display: flex; gap: 16px; margin-top: 14px; align-items: flex-start; }
+.sidebar {
+  width: 160px; flex: 0 0 160px; background: #fff;
+  border: 1px solid #d9e0ea; border-radius: 8px; padding: 12px 8px;
+  position: sticky; top: 14px;
+}
+.side-label { font-size: 11px; color: #8b93a7; letter-spacing: 2px; padding: 4px 10px 8px; }
+.nav-item {
+  padding: 9px 12px; margin: 2px 0; border-radius: 6px;
+  font-size: 14px; color: #3b4250; cursor: pointer;
+  border-left: 3px solid transparent;
+  transition: all .15s;
+}
+.nav-item:hover { background: #f2f6fc; }
+.nav-item.active { background: #e8f0fe; color: #1d63e0; border-left-color: #1d63e0; font-weight: 600; }
+.content { flex: 1; min-width: 0; }
+.view { min-height: 480px; }
+.stats-title { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+.stats-title-main { font-size: 18px; font-weight: 700; color: #12294d; }
+.stats-title-sub { font-size: 11px; color: #9aa4b2; letter-spacing: 0.12em; }
+.stats-refresh { margin-left: auto; }
+.toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.toolbar-hint { font-size: 12px; color: #8b93a7; }
+.main { margin-top: 0; }
 .img-card { min-height: 480px; }
 .result-img { width: 100%; }
+.empty-drop { width: 100%; }
+.empty-drop :deep(.el-upload-dragger) {
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; min-height: 440px; padding: 20px;
+  border: 2px dashed #a9c3ea; border-radius: 10px;
+  background: linear-gradient(180deg, #f8fafd, #f0f4fa);
+}
+.empty-drop :deep(.el-upload-dragger:hover) {
+  border-color: #1d63e0; background: #f2f7ff;
+}
+.empty-inner { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.empty-icon { margin-bottom: 6px; }
+.empty-title { font-size: 17px; font-weight: 600; color: #303133; }
+.empty-sub { font-size: 13px; color: #8b93a7; }
+.empty-steps { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; justify-content: center; }
+.empty-step {
+  font-size: 12px; color: #1d63e0; background: #e8f0fe;
+  border: 1px solid #cfe0f8; border-radius: 14px; padding: 3px 12px;
+}
 .export { width: 100%; margin-top: 12px; }
 .err-text { color: #f56c6c; margin: 8px 0 0; font-size: 13px; }
+
+/* ---- 测量结果 2×3 网格 ---- */
+.measure-card { margin-bottom: 12px; }
+.measure-head { display: flex; align-items: baseline; gap: 8px; }
+.measure-sub { font-size: 11px; color: #8b93a7; letter-spacing: 1px; }
+.m-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.sample-id { font-weight: 600; font-size: 13px; color: #303133; }
+.m-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.m-cell {
+  border: 1px solid #dfe5ee; border-radius: 8px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 2px;
+  background: #fafbfd;
+}
+.m-name { font-size: 11px; color: #8b93a7; letter-spacing: 1px; }
+.m-val { font-size: 22px; font-weight: 700; color: #16233a; font-family: Consolas, monospace; }
+.m-cell .pass-mark { margin: 0; }
+.m-status { background: #f0f7ff; border-color: #c9defa; }
+.m-meta {
+  display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: #8b93a7;
+  margin: 10px 0 2px;
+}
+
+/* ---- 底部结果条 ---- */
+.result-bar {
+  display: flex; align-items: stretch;
+  margin-top: 14px; background: #fff; border: 1px solid #d9e0ea; border-radius: 8px;
+  overflow: hidden;
+}
+.rb-label {
+  padding: 10px 16px; font-size: 12px; letter-spacing: 2px; color: #fff;
+  background: linear-gradient(180deg, #12294d, #0e1f3d);
+  display: flex; align-items: center;
+}
+.rb-cell {
+  flex: 1; padding: 8px 12px; border-left: 1px solid #eef1f5;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.rb-name { font-size: 10px; color: #8b93a7; letter-spacing: 1px; }
+.rb-val { font-size: 17px; color: #16233a; font-family: Consolas, monospace; }
+.rb-val.rb-ok { color: #23a55a; }
+.rb-val.rb-ng { color: #e53935; }
+.rb-status { background: #f7f9fc; }
+
+/* ---- 数据管理：规格书卡片列表 / AI 面板高度 ---- */
+.rc-list { list-style: none; padding: 0; margin: 12px 0 0; }
+.rc-item {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 4px; border-bottom: 1px solid #eef1f5;
+}
+.rc-name { font-size: 13px; color: #303133; }
+.data-ai-card .ai-panel { height: 540px; }
 .edit-wrap { position: relative; line-height: 0; overflow: hidden; }
 .edit-zoom { position: relative; width: 100%; transform-origin: 0 0; }
 .edit-img { width: 100%; display: block; }
@@ -1493,7 +1757,7 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 .article-select { flex: 1; min-width: 0; }
 .batch-progress { margin-top: 10px; }
 .batch-ok, .batch-err { margin-top: 10px; }
-.batch-path { color: #e8ecf4; word-break: break-all; margin: 4px 0 0; font-size: 12px; }
+.batch-path { color: #4a5568; word-break: break-all; margin: 4px 0 0; font-size: 12px; }
 .batch-report-btn { margin-top: 10px; width: 100%; }
 
 /* ---- 存入批次 ---- */
@@ -1528,11 +1792,11 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 }
 .batch-item {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 8px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 8px 0; border-bottom: 1px solid #eef1f5;
 }
 .batch-item-info { flex: 1; min-width: 0; margin-right: 8px; }
 .batch-item-name {
-  color: #e8ecf4; font-size: 13px;
+  color: #303133; font-size: 13px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .batch-item-meta { color: #8b93a7; font-size: 11px; margin-top: 2px; }
@@ -1546,14 +1810,14 @@ h1 { color: #e8ecf4; font-size: 20px; margin: 0; }
 }
 .review-item {
   display: flex; align-items: center; gap: 12px;
-  padding: 10px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 10px 8px; border-bottom: 1px solid #eef1f5;
   cursor: pointer;
 }
-.review-item:hover { background: rgba(255, 255, 255, 0.04); }
+.review-item:hover { background: #f2f6fc; }
 .review-item-disabled { cursor: not-allowed; opacity: 0.5; }
 .review-item-disabled:hover { background: transparent; }
 .review-name {
-  color: #e8ecf4; font-size: 13px; flex: 1; min-width: 0;
+  color: #303133; font-size: 13px; flex: 1; min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .review-hint { color: #8b93a7; font-size: 11px; }

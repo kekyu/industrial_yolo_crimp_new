@@ -831,6 +831,23 @@ def delete_batch(batch_id: int):
     return {'deleted': int(batch_id), 'rows': affected}
 
 
+@app.get('/api/stats/dashboard')
+def stats_dashboard():
+    """数据面板聚合接口：一次拿回今日/累计/OKNG/缺陷/趋势/AI意见/批次统计。
+
+    全部来自 detection_records + batches/samples, 无外部依赖。
+    """
+    db = _store()
+    return {
+        'today_count': db.detection_today_count(),
+        'stats': db.detection_stats(),
+        'metric_fails': db.detection_metric_fails(),
+        'trend': db.detection_trend(50),
+        'ai_verdicts': db.detection_ai_verdicts(),
+        'batches': db.batch_stats(20),
+    }
+
+
 def _recalibrate_core(db, batch_id):
     """用 db 里存的 outer/inner 轮廓逐样本重测（BT 逐图独立标定），
     把 BT 功能上线前入库的 px 批次升级成 mm，并按当前规则重判（含 αw>30°）。
@@ -976,4 +993,12 @@ def ai_config_info():
 
 # 前端构建产物托管(开发时用 Vite dev server 不经过这里; 演示时构建一次)
 if DIST_DIR.is_dir():
-    app.mount('/', StaticFiles(directory=str(DIST_DIR), html=True), name='static')
+    _dist = StaticFiles(directory=str(DIST_DIR), html=True)
+
+    @app.get('/')
+    def _index():
+        # index.html 每次都要新拉(带 ?v= 的强刷也是), 否则浏览器缓存旧包
+        return FileResponse(DIST_DIR / 'index.html', headers={
+            'Cache-Control': 'no-cache'})
+
+    app.mount('/', _dist, name='static')

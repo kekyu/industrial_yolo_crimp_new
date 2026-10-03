@@ -61,6 +61,18 @@ def _metric_row(row):
             "kind": row["kind"], "limit": row["limit_v"], "dev": row["dev"]}
 
 
+def _to_float(v):
+    """TEXT 列里的数值安全转 float；空串/None/坏值返回 None。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+# 指标英文名 → 中文名（缺陷统计图例用）
+LABEL_CN = {'Ch': '压接高度', 'Cw': '压接宽度', 'αw': '支撑角', 'La': '支撑间距'}
+
+
 class Store:
     def __init__(self, path=DEFAULT_DB):
         self.path = Path(path)
@@ -518,6 +530,116 @@ class Store:
                 " AND algorithm_result <> human_result").fetchone()[0]
         return {"total": total or 0, "ok": ok or 0, "ng": ng or 0,
                 "mismatch": mismatch or 0}
+
+    # ---------- 数据面板统计（ECharts 数据源） ----------
+
+    def detection_today_count(self):
+        """今天(自然日)确认了几条记录。created_at 是 'YYYY-MM-DD HH:MM:SS'。"""
+        prefix = datetime.now().strftime('%Y-%m-%d')
+        with self._lock:
+            n = self.conn.execute(
+                'SELECT COUNT(*) AS n FROM detection_records'
+                ' WHERE created_at LIKE ?', (prefix + '%',)).fetchone()['n']
+        return n or 0
+
+    def detection_trend(self, limit=50):
+        """最近确认记录的尺寸序列(时间正序, 老在前)。ch/cw/la/aw 缺测为 None。"""
+        with self._lock:
+            rows = list(self.conn.execute(
+                'SELECT created_at, ch, cw, la, aw FROM detection_records'
+                ' ORDER BY id DESC LIMIT ?', (limit,)))
+        trend = []
+        for r in reversed(rows):
+            stamp = r['created_at']
+            trend.append({
+                'time': stamp[11:16] if len(stamp) >= 16 else stamp,
+                'ch': _to_float(r['ch']), 'cw': _to_float(r['cw']),
+                'la': _to_float(r['la']), 'aw': _to_float(r['aw']),
+            })
+        return trend
+
+    def detection_metric_fails(self):
+        """每个指标被判不合格的次数(缺陷统计)。
+
+        以入库 measures_json 里 pass='fail' 的行计; 老数据没有判定字段时,
+        用 αw>30° 硬规则兜底补一个支撑角, 避免把 NG 全记到"未知"头上。
+        """
+        counts = {'Ch': 0, 'Cw': 0, 'αw': 0, 'La': 0}
+        with self._lock:
+            rows = list(self.conn.execute(
+                'SELECT measures_json, aw FROM detection_records'
+                ' WHERE algorithm_result = ?', ('ng',)))
+        for r in rows:
+            try:
+                measures = json.loads(r['measures_json'] or '[]')
+            except (ValueError, TypeError):
+                measures = []
+            found = False
+            for m in measures:
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get('name', ''))
+                if m.get('pass') == 'fail' and name in counts:
+                    counts[name] += 1
+                    found = True
+            if not found:
+                aw = _to_float(r['aw'])
+                if aw is not None and aw > 30:
+                    counts['αw'] += 1
+        return [{'name': k, 'label': LABEL_CN[k], 'fails': v}
+                for k, v in counts.items()]
+
+    def detection_ai_verdicts(self):
+        """AI 二诊意见分布: 同意 / 存疑 / 未做二诊。"""
+        agree = doubt = none = 0
+        with self._lock:
+            rows = list(self.conn.execute('SELECT ai_opinion FROM detection_records'))
+        for r in rows:
+            text = (r['ai_opinion'] or '').strip()
+            if not text:
+                none += 1
+                continue
+            try:
+                obj = json.loads(text)
+            except (ValueError, TypeError):
+                none += 1
+                continue
+            local = obj.get('local') if isinstance(obj, dict) else None
+            verdict = local.get('verdict') if isinstance(local, dict) else None
+            if verdict == 'agree':
+                agree += 1
+            elif verdict == 'doubt':
+                doubt += 1
+            else:
+                none += 1
+        return [{'name': '同意', 'value': agree},
+                {'name': '存疑', 'value': doubt},
+                {'name': '未二诊', 'value': none}]
+
+    def batch_stats(self, limit=20):
+        """每批样本总数 + ok/ng/其他 拆分(近 limit 批, 新在前)。"""
+        with self._lock:
+            batches = [dict(row) for row in self.conn.execute(
+                'SELECT id, name, created_at, article FROM batches'
+                ' ORDER BY id DESC LIMIT ?', (limit,))]
+            raw = list(self.conn.execute(
+                'SELECT batch_id, status, COUNT(*) AS n FROM samples'
+                ' GROUP BY batch_id, status'))
+        per = {}
+        for c in raw:
+            per.setdefault(c['batch_id'], {})[c['status'] or ''] = c['n']
+        rows = []
+        for b in batches:
+            c = per.get(b['id'], {})
+            rows.append({
+                'name': b['name'], 'created_at': b['created_at'],
+                'article': b.get('article') or '',
+                'total': sum(c.values()),
+                'ok': c.get('ok', 0),
+                'ng': c.get('ng', 0),
+                'other': sum(v for k, v in c.items() if k not in ('ok', 'ng')),
+            })
+        return rows
 
     # ---------- 对话 ----------
 
