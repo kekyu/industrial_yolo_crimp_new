@@ -1,0 +1,21 @@
+{
+  "article": "UNIVERSAL-CRIMP-ALL",
+  "rules": {
+    "Ch": {
+      "min": 0.7,
+      "unit": "mm"
+    },
+    "Cw": {
+      "min": 1.0,
+      "unit": "mm"
+    },
+    "La": {
+      "min": 0.1,
+      "unit": "mm"
+    },
+    "alphaW": {
+      "max": 80.0,
+      "unit": "deg"
+    }
+  }
+}

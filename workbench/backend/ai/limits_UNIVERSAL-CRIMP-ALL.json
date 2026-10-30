@@ -1,0 +1,24 @@
+{
+  "schema": "crimp.limits/1",
+  "unit": "mm",
+  "article": "UNIVERSAL-CRIMP-ALL",
+  "note": "由规格图识别的 Rule Card UNIVERSAL-CRIMP-ALL.json 生成（UNIVERSAL-CRIMP-ALL），来源可溯源。",
+  "default": {
+    "CH": {
+      "lower": 0.7,
+      "unit": "mm"
+    },
+    "CWM": {
+      "lower": 1.0,
+      "unit": "mm"
+    },
+    "LA": {
+      "lower": 0.1,
+      "unit": "mm"
+    },
+    "AW": {
+      "upper": 80.0,
+      "unit": "deg"
+    }
+  }
+}
