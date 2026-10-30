@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
-from workbench.backend.ai import (ai_config, ai_report, llm, metrics,
+from workbench.backend.ai import (ai_config, ai_report, judgment, llm, metrics,
                                   rulecard, second_opinion)
 from workbench.backend.agent import assistant, ingest, store
 
@@ -119,7 +119,9 @@ def _judge_measures(measures, article, status='ok'):
     """服务端按型号限值给引擎 measures 行补 pass/limit/kind/dev/rule 判定字段。
 
     判定只在服务端做，前端只负责展示 ✔/✗（B4 红线：AI 二诊也不能改这些字段）。
-    返回 (info, limits)；measures 行被原地补字段。
+    返回 (info, limits, structured)；measures 行被原地补字段。
+    structured 是结构化判定卡（verdict/risk_level/evidence_status/conflict/
+    limitations），LLM 只能解释它，不得改写。
     """
     sample = metrics.from_measures(measures, '_', status=status)
     limits = _limits_for_article(article)
@@ -133,7 +135,10 @@ def _judge_measures(measures, article, status='ok'):
             for key in ('limit', 'kind', 'dev', 'rule'):
                 if hit.get(key) is not None:
                     row[key] = hit[key]
-    return info, limits
+    structured = judgment.build_judgment(
+        sample, info, limits=limits, status=status, article=article,
+        model_ready=getattr(app.state, 'model', None) is not None)
+    return info, limits, structured
 
 
 def _image_hash(content):
@@ -183,12 +188,14 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
     res['image_hash'] = image_hash
     res['reused'] = reused
     if res.get('measures'):
-        info, _limits = _judge_measures(
+        info, _limits, structured = _judge_measures(
             res['measures'], article,
             'ok_no_strands' if res['status'] == 'partial' else res['status'])
         res['judgment'] = info
+        res['structured_judgment'] = structured
     else:
         res['judgment'] = None
+        res['structured_judgment'] = None
     return res
 
 
@@ -278,12 +285,14 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...),
     res['image_hash'] = _image_hash(content)
     res['reused'] = None
     if res.get('measures'):
-        info, _limits = _judge_measures(
+        info, _limits, structured = _judge_measures(
             res['measures'], article,
             'ok_no_strands' if res['status'] == 'partial' else res['status'])
         res['judgment'] = info
+        res['structured_judgment'] = structured
     else:
         res['judgment'] = None
+        res['structured_judgment'] = None
     return res
 
 
@@ -720,7 +729,7 @@ def _algorithm_result(measures, article, status):
     人工确认入库时调用：algorithm_result 由服务端说了算，客户端声称的
     pass 不作数（与 /api/second-opinion、/api/ingest 同一条红线）。
     """
-    _info, _limits = _judge_measures(measures, article, status)
+    _info, _limits, _structured = _judge_measures(measures, article, status)
     passes = [m.get('pass') for m in measures]
     if any(p == 'fail' for p in passes):
         return 'ng'
