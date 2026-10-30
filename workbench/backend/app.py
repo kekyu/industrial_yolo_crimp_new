@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from workbench.backend import engine
 from workbench.backend.ai import (ai_config, ai_report, evidence, judgment,
                                   llm, metrics, rulecard, second_opinion)
-from workbench.backend.agent import assistant, ingest, store
+from workbench.backend.agent import assistant, ingest, store, trace
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
 MODEL_PATH = PROJECT / 'models' / 'best.onnx'
@@ -165,6 +165,17 @@ def _attach_evidence(res, article='', limits=None):
         log.exception('证据卡构建失败，本次只返回判定卡')
 
 
+def _record_trace(res, article=''):
+    """落盘追溯并回填 run_id；失败只记日志，不影响检测结果。"""
+    try:
+        record = trace.build_trace(res, article=article, model_path=MODEL_PATH)
+        trace.save_trace(record)
+        res['run_id'] = record['run_id']
+        res['condition_fingerprint'] = record['condition_fingerprint']
+    except Exception:
+        log.exception('追溯落盘失败，本次仍返回检测结果')
+
+
 def _image_hash(content):
     """原图字节指纹（SHA-256 hex）。同一张图改名/换批次再传, 指纹不变——
     这就是"再次上传复用上次编辑轮廓"的匹配键。"""
@@ -222,6 +233,7 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
         res['judgment'] = None
         res['structured_judgment'] = None
     _attach_evidence(res, article, _limits)
+    _record_trace(res, article)
     return res
 
 
@@ -321,7 +333,23 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...),
         res['judgment'] = None
         res['structured_judgment'] = None
     _attach_evidence(res, article, _limits)
+    _record_trace(res, article)
     return res
+
+
+@app.get('/api/traces')
+def traces(limit: int = 20):
+    """最近检测追溯摘要（run_id / 结论 / 版本），供追溯列表使用。"""
+    return {'traces': trace.list_traces(limit)}
+
+
+@app.get('/api/trace/{run_id}')
+def trace_detail(run_id: str):
+    """按 run_id 回放一次检测：固定输入、E1–E5、判定卡、四视图。"""
+    record = trace.load_trace(run_id)
+    if record is None:
+        raise HTTPException(404, '追溯记录不存在')
+    return record
 
 
 # ---- 批量检测: 选文件夹 → 后台线程逐张 analyze → 结果图 + 汇总 CSV 落新文件夹 ----
