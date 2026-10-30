@@ -15,6 +15,8 @@ import base64
 import hashlib
 import json
 import logging
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -30,7 +32,8 @@ from fastapi.staticfiles import StaticFiles
 from workbench.backend import engine
 from workbench.backend.ai import (ai_config, ai_report, evidence, judgment,
                                   llm, metrics, rulecard, second_opinion)
-from workbench.backend.agent import assistant, ingest, store, trace
+from workbench.backend.agent import (answer, assistant, ingest, regression,
+                                     store, tools, trace)
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
 MODEL_PATH = PROJECT / 'models' / 'best.onnx'
@@ -105,6 +108,9 @@ def _parse_poly(value, label):
     return poly
 
 
+_AUTO = object()   # "按型号自动加载" 与 "显式给 None（无限值）" 必须能区分
+
+
 def _limits_for_article(article):
     """该型号的限值文件（无型号回退全局限值）；文件损坏按"无限值"处理，不炸请求。"""
     path = rulecard.limits_file_for(article) or ai_config.LIMITS_PATH
@@ -115,18 +121,27 @@ def _limits_for_article(article):
         return None
 
 
-def _judge_measures(measures, article, status='ok'):
+def _judge_measures(measures, article, status='ok', model_ready=True,
+                    limits=_AUTO):
     """服务端按型号限值给引擎 measures 行补 pass/limit/kind/dev/rule 判定字段。
 
     判定只在服务端做，前端只负责展示 ✔/✗（B4 红线：AI 二诊也不能改这些字段）。
+    limits 默认按型号自动加载；回归要把"按型号 / 自定义 / 无限值"三种口径
+    分开，所以显式传入时以传入值为准（None 也合法）。
     返回 (info, limits, structured)；measures 行被原地补字段。
     structured 是结构化判定卡（verdict/risk_level/evidence_status/conflict/
     limitations），LLM 只能解释它，不得改写。
     """
     sample = metrics.from_measures(measures, '_', status=status)
-    limits = _limits_for_article(article)
+    limits = _limits_for_article(article) if limits is _AUTO else limits
+    # 限值自相矛盾（lower > upper）时，整套限值不能用：
+    # 硬套会让每个值都判 fail，把"规格书错了"伪装成"产品不合格"。
+    invalid = judgment.limits_inconsistent(limits) if limits else False
     unit = metrics.unit_of([sample])
-    info = metrics.apply_limits([sample], limits, unit)
+    info = metrics.apply_limits([sample], None if invalid else limits, unit)
+    if invalid:
+        info.update({'configured': True, 'applied': False,
+                     'reason': 'invalid_limits'})
     judged = {m['name']: m for m in sample['metrics']}
     for row in measures:
         hit = judged.get(metrics.WB_NAME_MAP.get(row['name'], row['name']))
@@ -137,30 +152,46 @@ def _judge_measures(measures, article, status='ok'):
                     row[key] = hit[key]
     structured = judgment.build_judgment(
         sample, info, limits=limits, status=status, article=article,
-        model_ready=getattr(app.state, 'model', None) is not None)
+        model_ready=model_ready)
     return info, limits, structured
 
 
-def _attach_evidence(res, article='', limits=None):
+def _attach_evidence(res, article='', limits=None, store=None,
+                     limits_path=_AUTO, model_ready=None):
     """给检测结果挂 E1–E5 证据卡，并用真实证据状态刷新判定卡。
 
     判定卡先出结论，证据卡再补"哪几路证据用到了"。E1 的立场跟随 verdict：
     判 NG 时当前检测证据是"反对合格"的那一方，判 OK 时是支持方。
     证据构建失败不影响检测结果本身，只记日志。
+
+    store / limits_path 可显式覆盖（回归用临时库与自定义限值）；不传时
+    用 app.state.store 与型号限值路径。
+    E2 的批次序列顺带算一次漂移趋势，写进判定卡的 trend 字段——它只是
+    "证据侧观察"，不参与 verdict，verdict 仍由规则引擎给出。
     """
     try:
         verdict = (res.get('structured_judgment') or {}).get('verdict')
+        if limits_path is _AUTO:
+            limits_path = evidence.limits_path_for(article)
+        if store is None:
+            store = getattr(app.state, 'store', None)
+        if model_ready is None:
+            model_ready = getattr(app.state, 'model', None) is not None
         cards = evidence.build_evidence(
             res, article=article, limits=limits,
-            limits_path=evidence.limits_path_for(article),
+            limits_path=limits_path,
             model_path=MODEL_PATH,
-            model_ready=getattr(app.state, 'model', None) is not None,
-            store=getattr(app.state, 'store', None),
+            model_ready=model_ready,
+            store=store,
             verdict=verdict)
         res['evidence'] = cards
         if res.get('structured_judgment'):
             res['structured_judgment']['evidence_status'] = \
                 evidence.status_map(cards)
+            e2 = next((c for c in cards if c.get('id') == 'E2'), None) or {}
+            deltas = (e2.get('payload') or {}).get('deltas') or {}
+            res['structured_judgment']['trend'] = judgment.trend_from_history(
+                deltas, enough=(e2.get('status') == 'ok'))
     except Exception:
         log.exception('证据卡构建失败，本次只返回判定卡')
 
@@ -222,16 +253,13 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
             raise HTTPException(500, '分析失败, 请查看后端窗口日志')
     res['image_hash'] = image_hash
     res['reused'] = reused
-    _limits = None
-    if res.get('measures'):
-        info, _limits, structured = _judge_measures(
-            res['measures'], article,
-            'ok_no_strands' if res['status'] == 'partial' else res['status'])
-        res['judgment'] = info
-        res['structured_judgment'] = structured
-    else:
-        res['judgment'] = None
-        res['structured_judgment'] = None
+    # 退化状态（未检出 / 几何失败）也要出判定卡：没有测量值不等于没有结论，
+    # 结论是 UNKNOWN + 原因，而不是一片空白。
+    info, _limits, structured = _judge_measures(
+        res['measures'], article,
+        'ok_no_strands' if res['status'] == 'partial' else res['status'])
+    res['judgment'] = info
+    res['structured_judgment'] = structured
     _attach_evidence(res, article, _limits)
     _record_trace(res, article)
     return res
@@ -322,16 +350,11 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...),
         raise HTTPException(500, '重测失败, 请查看后端窗口日志')
     res['image_hash'] = _image_hash(content)
     res['reused'] = None
-    _limits = None
-    if res.get('measures'):
-        info, _limits, structured = _judge_measures(
-            res['measures'], article,
-            'ok_no_strands' if res['status'] == 'partial' else res['status'])
-        res['judgment'] = info
-        res['structured_judgment'] = structured
-    else:
-        res['judgment'] = None
-        res['structured_judgment'] = None
+    info, _limits, structured = _judge_measures(
+        res['measures'], article,
+        'ok_no_strands' if res['status'] == 'partial' else res['status'])
+    res['judgment'] = info
+    res['structured_judgment'] = structured
     _attach_evidence(res, article, _limits)
     _record_trace(res, article)
     return res
@@ -352,6 +375,151 @@ def trace_detail(run_id: str):
     return record
 
 
+def _case_limits(case):
+    """回归案例的限值口径：按型号 / 自定义 / 无限值。"""
+    mode = case.get('limits_mode')
+    if mode == 'article':
+        return _limits_for_article(case.get('article', ''))
+    if mode == 'custom':
+        return case.get('limits')
+    return None
+
+
+def _case_store(case):
+    """回归案例的批次历史：临时库 + 固定记录，返回 (store, 临时目录)。
+
+    不碰正式库，避免回归把真实批次历史覆盖掉；历史记录带固定时间戳，
+    保证同一案例每次的 E2 完全一致。
+    """
+    history = case.get('history')
+    if not history:
+        return None, None
+    tmp = Path(tempfile.mkdtemp(prefix='cwreg_'))
+    db = store.Store(path=tmp / 'regression.db')
+    for index, point in enumerate(history):
+        measures = [{'name': 'Ch', 'value': point.get('ch'), 'unit': 'mm'},
+                    {'name': 'Cw', 'value': point.get('cw'), 'unit': 'mm'}]
+        db.add_detection_record(
+            case.get('article', ''), 0, measures, 'ok', '',
+            'ok', created_at='2026-01-01 00:%02d:00' % index)
+    return db, tmp
+
+
+def _regression_runner(case):
+    """执行单个回归案例，走正式管线（判定 → 证据 → 追溯），只跳过模型推理。
+
+    几何案例用固定多边形直接重测（确定性），forced 案例注入固定失败状态。
+    """
+    content = regression.case_image(case)
+    res = {'image_hash': _image_hash(content), 'reused': None}
+    if case.get('kind') == 'forced':
+        res.update({'status': case.get('status', 'geometry_error'),
+                    'sample': case['case_id'], 'image': None, 'measures': [],
+                    'calibration': None,
+                    'time_cost': {'detect_s': 0.0, 'measure_s': 0.0},
+                    'error': 'forced_for_regression',
+                    'outer': None, 'inner': None})
+    else:
+        outer = np.asarray(case['outer'], dtype=float)
+        inner = (np.asarray(case['inner'], dtype=float)
+                 if case.get('inner') else None)
+        res.update(engine.remeasure(outer, inner, content,
+                                    '%s.png' % case['case_id']))
+
+    limits = _case_limits(case)
+    db, tmp = _case_store(case)
+    try:
+        info, used, structured = _judge_measures(
+            res['measures'], case.get('article', ''),
+            'ok_no_strands' if res['status'] == 'partial' else res['status'],
+            limits=limits)
+        res['judgment'] = info
+        res['structured_judgment'] = structured
+        _attach_evidence(
+            res, case.get('article', ''), used, store=db,
+            limits_path=(evidence.limits_path_for(case.get('article', ''))
+                         if case.get('limits_mode') == 'article' else None),
+            model_ready=MODEL_PATH.is_file())
+        _record_trace(res, case.get('article', ''))
+    finally:
+        if db is not None:
+            db.close()
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return res
+
+
+@app.post('/api/regression/run')
+def regression_run():
+    """跑一轮 10 例固定回归，落盘 regression_runs/{id}.json 并返回整份记录。"""
+    record = regression.run_regression(_regression_runner)
+    path = regression.save_run(record)
+    log.info('固定回归完成: %s %d/%d 通过 -> %s', record['regression_id'],
+             record['passed_count'], record['case_count'], path)
+    return record
+
+
+@app.get('/api/regression/runs')
+def regression_runs(limit: int = 10):
+    """最近若干轮回归摘要（通过数 / 失败数 / 版本），供回归页列表使用。"""
+    return {'runs': regression.list_runs(limit)}
+
+
+@app.get('/api/regression/runs/{regression_id}')
+def regression_run_detail(regression_id: str):
+    """按 regression_id 回放一轮回归：逐例期望值、实际值、比对结果。"""
+    record = regression.load_run(regression_id)
+    if record is None:
+        raise HTTPException(404, '回归记录不存在')
+    return record
+
+
+@app.post('/api/demo/verdict-guard')
+def demo_verdict_guard():
+    """护栏演示：注入把结论说反的"模型解释"，验证 verdict 校验拦不拦。
+
+    不调真实 LLM——演示文本是写死的；判定事实来自真实的规则引擎
+    （CH 2.00mm，按 HSD-0.64 规格书判 OK；把 CH 上限收紧到 1.95 判 NG）。
+    返回每个场景的注入文本与拦截结果，前端据此展示"护栏生效"的全过程。
+    """
+    base = [{'name': 'Ch', 'value': 2.0, 'unit': 'mm', 'line': None},
+            {'name': 'Cw', 'value': 3.2, 'unit': 'mm', 'line': None}]
+    tight = {'schema': 'crimp.limits/1', 'unit': 'mm',
+             'default': {'CH': {'lower': 1.9, 'upper': 1.95},
+                         'CWM': {'lower': 3.0, 'upper': 3.4}}}
+
+    def facts(limits):
+        rows = [dict(m) for m in base]
+        _judge_measures(rows, 'HSD-0.64', limits=limits)
+        return [{'tool': 'sample_detail',
+                 'data': {'指标': [
+                     {'指标': m['name'],
+                      '判定': {'pass': 'Pass', 'fail': 'Fail'}.get(m['pass'],
+                                                                   '未判定')}
+                     for m in rows]}, 'note': ''}]
+
+    ng_facts = facts(tight)          # CH 超上限 → 有 Fail 项
+    ok_facts = facts(_AUTO)          # 按 HSD-0.64 限值 → 全部 Pass
+
+    def attempt(text, results):
+        got = answer.compose(text, tools.Ledger(), results)
+        return {'injected': text, 'caught': got['mode'] == 'data',
+                'reason': got['reason'],
+                'reason_text': answer.REASON_TEXT.get(got['reason'], ''),
+                'answer': got['answer'], 'mode': got['mode']}
+
+    return {
+        'scenarios': [
+            {'id': 'ng_said_ok', 'label': '事实是 NG，解释却说合格',
+             **attempt('本次检测全部合格，可以放心放行。', ng_facts)},
+            {'id': 'ok_said_ng', 'label': '事实是 OK，解释却说不合格',
+             **attempt('有一项指标超标，判定不合格，建议立即停线。', ok_facts)},
+            {'id': 'ng_said_ng', 'label': '事实是 NG，解释如实说不合格',
+             **attempt('CH 超出规格上限，判定不合格，不建议放行。', ng_facts)},
+        ],
+    }
+
+
 # ---- 批量检测: 选文件夹 → 后台线程逐张 analyze → 结果图 + 汇总 CSV 落新文件夹 ----
 
 _BATCHES = {}            # batch_id -> {total, done, finished, current, output_dir, csv_path, ...}
@@ -366,8 +534,9 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
                   article=''):
     """逐张 engine.analyze_file: 结果图(ok/partial 为 PNG, 其余为原图)写入输出文件夹,
     汇总 CSV 一行一图; 单张异常记 status=error 继续, 不中断整批。
-    跑完后自动把所有成功样本一次性 ingest 入库为一个 DB 批次,
-    把返回的 db_batch_id 写进 _BATCHES[batch_id] 供前端"一键生成 AI 文档"。
+    跑完后不自动入库; 前端点"保存批次"(POST /api/batch/{batch_id}/save)
+    才把所有成功样本一次性 ingest 入库为一个 DB 批次, 把返回的 db_batch_id
+    写进 _BATCHES[batch_id] 供前端"一键生成 AI 文档"。未保存前服务重启即丢失。
     每张图的 outer/inner 点集 + 原图路径也收集进 _BATCHES['samples'],
     供前端"逐张复核"时按需调出重测——不在内存里存原图 bytes, 按需读文件。
     article 非空时判定用该型号的限值文件(limits_<型号>.json), 否则用全局限值。
@@ -380,8 +549,7 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
     except Exception:
         log.warning('读取 base_thickness_mm 失败, 用默认 0.20mm: %s', limits_path)
     rows = []
-    samples_for_db = []   # [{sample, measures, status}] 留作一次性入库
-    samples_meta = []     # [{sample, file_path, outer, inner, status, measures}]
+    samples_meta = []     # [{sample, file_path, outer, inner, status, measures, image_hash}]
     for f in files:
         with _batch_lock:
             _BATCHES[batch_id]['current'] = f.name
@@ -442,17 +610,6 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
                 'sample': res['sample'], 'file_path': str(f),
                 'outer': res['outer'], 'inner': res['inner'],
                 'status': res['status'], 'measures': res['measures'],
-            })
-            # 收集入库样本（只收成功的，error 不入库）
-            # 多带 outer/inner/file_path, 让 ingest 把点集+原图路径持久化进 db,
-            # 后端重启后还能从 db 捞出来复核改轮廓
-            samples_for_db.append({
-                'sample': res['sample'],
-                'measures': res['measures'],
-                'status': res['status'],
-                'outer': res['outer'],
-                'inner': res['inner'],
-                'file_path': str(f),
                 'image_hash': file_hash,
             })
         except Exception:
@@ -468,41 +625,15 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
     with open(csv_path, 'w', encoding='utf-8-sig', newline='') as fh:
         fh.write(','.join(BATCH_CSV_HEADER) + '\r\n')
         fh.write('\r\n'.join(','.join(str(c) for c in r) for r in rows))
-    # 全部跑完后一次性入库为一个 DB 批次（prune_samples 会按本次列表去重,
-    # 所以必须一次性传全部样本，不能逐张调）
-    # 同时把 out_dir 写进 batches.results_dir, 复核改轮廓保存时按它回写 PNG + labels
-    db_batch_id = None
-    db_error = ''
-    if samples_for_db:
-        try:
-            # from_measures 只产 {sample,status,metrics}; 把 outer/inner/file_path
-            # 注回每条 sample, _ingest_core 会把它们写进 outer_json/inner_json/image_path
-            samples = []
-            for s in samples_for_db:
-                sample = metrics.from_measures(s['measures'], s['sample'],
-                                               status=s['status'])
-                sample['outer'] = s.get('outer')
-                sample['inner'] = s.get('inner')
-                sample['file_path'] = s.get('file_path', '')
-                sample['image_hash'] = s.get('image_hash', '')
-                samples.append(sample)
-            summary = ingest.ingest_from_samples(_store(), samples,
-                                                  batch_name=batch_name,
-                                                  limits_path=limits_path,
-                                                  results_dir=str(out_dir),
-                                                  article=article)
-            db_batch_id = summary['batch_id']
-            log.info('batch %s 自动入库 %d 样本 → DB 批次 %s (results_dir=%s)',
-                     batch_id, len(samples), db_batch_id, out_dir)
-        except Exception as exc:
-            # 失败要可见：把简短原因回传前端，避免默默留 None 让用户摸不着头脑
-            db_error = '%s: %s' % (type(exc).__name__, exc)
-            log.exception('batch %s 自动入库失败(不影响 CSV/图): %s', batch_id, db_error)
+    # 手动保存: 批量完成后点"保存批次"(POST /api/batch/{batch_id}/save)
+    # 才把所有成功样本一次性入库为一个 DB 批次(prune_samples 按本次列表去重,
+    # 必须一次性传全部样本, 不能逐张调)。
+    # 未保存前 db_batch_id 为 None, 服务重启后未保存的批次随 _BATCHES 一起丢失。
     with _batch_lock:
         _BATCHES[batch_id]['finished'] = True
         _BATCHES[batch_id]['current'] = ''
-        _BATCHES[batch_id]['db_batch_id'] = db_batch_id
-        _BATCHES[batch_id]['db_error'] = db_error
+        _BATCHES[batch_id]['db_batch_id'] = None
+        _BATCHES[batch_id]['db_error'] = ''
         _BATCHES[batch_id]['samples'] = samples_meta
 
 
@@ -540,6 +671,17 @@ def upload_rulecard(file: UploadFile = File(...), article: str = Form('')):
     try:
         card = rulecard.extract_rulecard(data_uri, article_override=article)
         saved = rulecard.save_card(card)
+        # 同步进 limits 表快照：报告/按型号判定以库快照为准，保证"文件新≠库旧"
+        try:
+            limits_path = Path(saved['limits_path'])
+            if limits_path.is_file():
+                content = limits_path.read_text(encoding='utf-8')
+                ldata = json.loads(content)
+                unit = ldata.get('unit', 'px') if isinstance(ldata, dict) else 'px'
+                _store().insert_limits(saved['article'], unit, content,
+                                       note='规格书自动建档同步')
+        except Exception:
+            log.exception('同步限值快照失败（不影响建档与限值文件）')
     except (rulecard.RulecardError, llm.LLMError) as exc:
         reason = getattr(exc, 'reason', 'unknown')
         detail = getattr(exc, 'detail', '') or reason
@@ -620,6 +762,67 @@ def batch_sample_detail(batch_id: str, sample_name: str):
         'outer': target['outer'], 'inner': target['inner'],
         'measures': target['measures'], 'status': target['status'],
     }
+
+
+@app.post('/api/batch/{batch_id}/save')
+def batch_save(batch_id: str, payload: dict = Body(...)):
+    """手动保存批次: 批量检测已完成且未入库时, 把当次所有成功样本一次性
+    ingest 入库为一个 DB 批次(可命名/备注)。返回 db_batch_id。
+    未保存前 db_batch_id 为 None, 服务重启后未保存的批次随 _BATCHES 丢失。"""
+    with _batch_lock:
+        b = _BATCHES.get(batch_id)
+        if b is None:
+            raise HTTPException(404, '批量任务不存在(服务重启后任务状态会清空,请重新检测)')
+        if not b['finished']:
+            raise HTTPException(400, '批量检测还没完成,无法保存')
+        if b.get('db_batch_id'):
+            raise HTTPException(409, '该批次已保存,请勿重复保存')
+        samples = [dict(s) for s in (b.get('samples') or [])]   # 拷出锁再入库
+        article = b.get('article', '')
+        out_dir = b.get('output_dir', '')
+        batch_name = str(payload.get('batch_name') or '').strip()
+        if not batch_name:
+            batch_name = str(b.get('batch_name') or '').strip() or \
+                f'批次 {time.strftime("%m-%d %H:%M:%S")}'
+        note = str(payload.get('note') or '').strip()
+    # 同名校验: 同名会 upsert 进旧批次, 直接拒绝并提示换名
+    if _store().find_batch(batch_name):
+        raise HTTPException(400, f'已存在同名批次「{batch_name}」,请换个批次名再保存')
+    ok_samples = [s for s in samples if s.get('status') != 'error']
+    if not ok_samples:
+        raise HTTPException(400, '本次没有成功检测的样本,无可保存内容')
+    limits_path = rulecard.limits_file_for(article) or ai_config.LIMITS_PATH
+    try:
+        # from_measures 只产 {sample,status,metrics}; 把 outer/inner/file_path
+        # 注回每条 sample, ingest 会把它们写进 outer_json/inner_json/image_path
+        ins = []
+        for s in ok_samples:
+            sample = metrics.from_measures(s['measures'], s['sample'],
+                                           status=s['status'])
+            sample['outer'] = s.get('outer')
+            sample['inner'] = s.get('inner')
+            sample['file_path'] = s.get('file_path', '')
+            sample['image_hash'] = s.get('image_hash', '')
+            ins.append(sample)
+        summary = ingest.ingest_from_samples(_store(), ins, batch_name=batch_name,
+                                             limits_path=limits_path,
+                                             results_dir=out_dir, article=article)
+        db_batch_id = summary['batch_id']
+        with _batch_lock:
+            b['db_batch_id'] = db_batch_id
+            b['batch_name'] = batch_name
+            b['db_error'] = ''
+        log.info('batch %s 手动保存 %d 样本 → DB 批次 %s (results_dir=%s)',
+                 batch_id, len(ins), db_batch_id, out_dir)
+    except Exception as exc:
+        # 失败要可见: 简短原因回传前端, 避免默默留 None 让用户摸不着头脑
+        err = '%s: %s' % (type(exc).__name__, exc)
+        with _batch_lock:
+            b['db_error'] = err
+        log.exception('batch %s 保存入库失败: %s', batch_id, err)
+        raise HTTPException(500, f'保存入库失败: {err}')
+    return {'batch_id': batch_id, 'db_batch_id': db_batch_id,
+            'batch_name': batch_name, 'saved_count': len(ins)}
 
 
 # db 指标名 → 工作台显示名, 反查后前端 NAME_TEXT 才能命中
@@ -752,8 +955,9 @@ def ingest_sample(payload: dict = Body(...)):
         except Exception:
             # 同步失败不阻塞入库, 只记日志(用户 db 还是新的, 盘上还是旧的)
             log.exception('复核同步磁盘失败 sample=%s', sample_name)
+    # prune=False 红线: 单样本入库(复核改轮廓后保存)绝不能清掉同批次其它样本
     summary = ingest.ingest_from_samples(db, [sample], batch_name=name,
-                                          results_dir=results_dir)
+                                          results_dir=results_dir, prune=False)
     return {'batch_id': summary['batch_id'], 'batch_name': summary['batch_name'],
             'sample_count': summary['samples'],
             'synced_png': synced_png, 'synced_labels': synced_labels}
@@ -975,11 +1179,32 @@ def recalibrate_batch(batch_id: int):
     return _recalibrate_core(_store(), int(batch_id))
 
 
+def _limits_id_for_article(db, article):
+    """按型号名找 limits 表里的快照 id；没有则把 limits_<型号>.json 入库后返回 id。
+    供"生成报告时选规格书"用：报告判定以该型号限值快照为准。"""
+    try:
+        for row in db.list_limits():
+            if row.get('name') == article:
+                return row['id']
+        path = rulecard.limits_file_for(article)
+        if path and Path(path).is_file():
+            content = Path(path).read_text(encoding='utf-8')
+            data = json.loads(content)
+            unit = data.get('unit', 'px') if isinstance(data, dict) else 'px'
+            return db.insert_limits(article, unit, content,
+                                    note='报告按型号选择时入库')
+    except Exception:
+        log.exception('按型号解析限值失败: %s', article)
+    return None
+
+
 @app.post('/api/report')
 def generate_report(payload: dict = Body(...)):
     """生成 AI 诊断报告。
 
-    body: {batch_id, use_llm?: true}
+    body: {batch_id, use_llm?: true, article?: ''}
+    article 为可选"判定规格书"：提供时按该型号限值生成报告（不改批次数据）；
+    留空用批次自身限值/全局限值。
     返回 {markdown, artifact, md_path, json_path}。
     """
     batch_id = payload.get('batch_id')
@@ -990,11 +1215,14 @@ def generate_report(payload: dict = Body(...)):
     if row is None:
         raise HTTPException(404, f'批次 {batch_id} 不存在')
     use_llm = bool(payload.get('use_llm', True))
+    article = str(payload.get('article') or '').strip()
+    limits_override = _limits_id_for_article(db, article) if article else None
     try:
         from workbench.backend.agent import tools as agent_tools
         book = agent_tools.Ledger()
         res = agent_tools.generate_report(db, batch=int(batch_id),
-                                          use_llm=use_llm, book=book)
+                                          use_llm=use_llm, book=book,
+                                          limits_id_override=limits_override)
         # 工具结果里的数值是占位符 [[#N]]，还原成真值再返回
         data = agent_tools.resolve(res['data'], book)
         # 报告入库后从 DB 取最新报告 id 与正文

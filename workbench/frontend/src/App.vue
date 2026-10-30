@@ -4,6 +4,11 @@ import { ElMessage } from 'element-plus'
 
 // 数据面板图表组件：按需懒加载, echarts 单独分包, 不拖慢首屏
 const StatsPanel = defineAsyncComponent(() => import('./components/StatsPanel.vue'))
+// P5：判定卡 / 证据卡 / 追溯页 / 回归页（同样懒加载, 不进首屏包）
+const JudgmentCard = defineAsyncComponent(() => import('./components/JudgmentCard.vue'))
+const EvidenceCards = defineAsyncComponent(() => import('./components/EvidenceCards.vue'))
+const TraceView = defineAsyncComponent(() => import('./components/TraceView.vue'))
+const RegressionView = defineAsyncComponent(() => import('./components/RegressionView.vue'))
 
 const analyzing = ref(false)
 const result = ref(null)        // {sample, image, measures, status, time_cost, error, outer, inner}
@@ -109,13 +114,18 @@ async function loadFeatures() {
 }
 
 // ---- 仪器风三段式布局：侧边导航切换 + 顶栏状态灯 + 底部结果条 ----
-const activeNav = ref('single')    // single | batch | history | data | stats
+const activeNav = ref('single')    // single | batch | history | data | stats | trace | regression
 const sysOnline = ref(false)
 const statsData = ref(null)        // GET /api/stats/dashboard 聚合数据
+// trace/regression 首次切到才挂载（v-if 控制）, 避免进页面就请求
+const traceMounted = ref(false)
+const regressionMounted = ref(false)
 function switchNav(name) {
   activeNav.value = name
   if (name === 'history') loadRecords()
   if (name === 'stats') loadStats()
+  if (name === 'trace') traceMounted.value = true
+  if (name === 'regression') regressionMounted.value = true
 }
 async function loadStats() {
   try {
@@ -967,6 +977,9 @@ function reviewTagType(status) {
         <div class="nav-item" :class="{ active: activeNav === 'history' }" @click="switchNav('history')">历史记录</div>
         <div class="nav-item" :class="{ active: activeNav === 'stats' }" @click="switchNav('stats')">数据面板</div>
         <div class="nav-item" :class="{ active: activeNav === 'data' }" @click="switchNav('data')">数据管理</div>
+        <div class="side-label">质量护栏</div>
+        <div class="nav-item" :class="{ active: activeNav === 'trace' }" @click="switchNav('trace')">检测追溯</div>
+        <div class="nav-item" :class="{ active: activeNav === 'regression' }" @click="switchNav('regression')">固定回归</div>
       </aside>
       <main class="content">
         <section v-show="activeNav === 'single'" class="view">
@@ -1188,6 +1201,14 @@ function reviewTagType(status) {
         </el-card>
       </el-col>
     </el-row>
+          <!-- P5：结构化判定卡 + E1–E5 证据卡（响应未带这两个字段时不渲染） -->
+          <template v-if="result && (result.structured_judgment || (result.evidence && result.evidence.length))">
+            <JudgmentCard v-if="result.structured_judgment" :judgment="result.structured_judgment"
+                          :run-id="result.run_id || ''"
+                          :fingerprint="result.condition_fingerprint || ''" />
+            <EvidenceCards v-if="result.evidence && result.evidence.length"
+                           :cards="result.evidence" />
+          </template>
         </section>
 
         <!-- 批量检测 -->
@@ -1424,6 +1445,16 @@ function reviewTagType(status) {
               </el-card>
             </el-col>
           </el-row>
+        </section>
+
+        <!-- 检测追溯 -->
+        <section v-show="activeNav === 'trace'" class="view">
+          <TraceView v-if="traceMounted" />
+        </section>
+
+        <!-- 固定回归 -->
+        <section v-show="activeNav === 'regression'" class="view">
+          <RegressionView v-if="regressionMounted" />
         </section>
       </main>
     </div>

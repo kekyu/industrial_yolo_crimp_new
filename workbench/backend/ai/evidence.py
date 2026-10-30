@@ -63,6 +63,8 @@ def file_sha256(path):
 
 def _stamp_of(path):
     """文件时间戳 → ISO 字符串，作为证据的 retrieved_at。"""
+    if not path:
+        return None
     path = Path(path)
     if not path.is_file():
         return None

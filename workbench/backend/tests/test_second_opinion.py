@@ -204,7 +204,9 @@ def _jpg(size=(200, 120)):
     return buf.getvalue()
 
 
-def test_features_default_off():
+def test_features_default_off(monkeypatch):
+    # 本机 local.env 可能开着 VLM; 该用例验证的是"默认关闭"行为, 需自行钉住开关
+    monkeypatch.setattr(ai_config, "VLM_SECOND_OPINION_ENABLED", False)
     assert client.get("/api/features").json()["vlm_second_opinion"] is False
 
 
@@ -233,7 +235,8 @@ def test_second_opinion_ignores_client_pass():
     assert any(r["level"] == "fail" for r in body["local"]["regions"])
 
 
-def test_second_opinion_vlm_disabled_server_side():
+def test_second_opinion_vlm_disabled_server_side(monkeypatch):
+    monkeypatch.setattr(ai_config, "VLM_SECOND_OPINION_ENABLED", False)
     rows = [{"name": "Ch", "value": 2.0, "unit": "mm"}]
     r = client.post(
         "/api/second-opinion",

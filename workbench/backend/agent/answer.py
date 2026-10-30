@@ -35,9 +35,71 @@ REASON_TEXT = {
     "unknown_placeholder": "模型引用的数字编号在本次查询里不存在",
     "unknown_numbers": "模型自己写了数字，无法追溯到工具输出",
     "empty": "模型没有给出内容",
+    "verdict_mismatch": "模型的结论与判定事实相反，已拦截",
 }
 
-FALLBACK_HEAD = "**以下是工具直接查到的数据**（模型的话没能通过逐位校验：%s）。"
+FALLBACK_HEAD = "**以下是工具直接查到的数据**（模型的话没能通过校验：%s）。"
+
+# ---- 结论词护栏：guard 管数字，这里管结论 ----
+# 模型不能把判定说反。只查 prose（模型的话）；直出表格里的 Pass/Fail 是
+# 程序排的，不在此列。结论词分两组，正则互斥（"不合格" 不会命中 "合格"）。
+NG_CLAIM_RE = re.compile(r"不合格|未通过|不通过|超标|判废|(?<![A-Za-z])Fail(?![A-Za-z])")
+OK_CLAIM_RE = re.compile(r"(?<![不未没])合格|(?<![未不没])通过|全部符合|均符合"
+                         r"|(?<![A-Za-z])(?:Pass|OK)(?![A-Za-z])")
+# 判定没生效时，模型只要如实说"没判"就不算说反
+UNJUDGED_OK_RE = re.compile(r"未判定|无法判定|没做合格判定|不做合格判定|没有限值"
+                            r"|未做判定|不具备判定依据|不能据此认为.*合格")
+
+
+def _verdict_facts(results):
+    """从工具返回里提取权威判定事实。
+
+    判定字段是中文词（Pass/Fail/未判定），不走占位符，compose 阶段可直接读。
+    返回 {judged, has_fail, has_pass}：
+      judged=None  没调到带判定的工具，没有事实可校验
+      judged=False 工具明确说这批没做合格判定（判定说明）
+      judged=True  存在判定生效的项
+    """
+    has_fail = has_pass = False
+    judged = None
+    for result in results or []:
+        data = result.get("data") or {}
+        note = str(data.get("判定说明") or "")
+        if "没" in note and "判定" in note:
+            judged = False
+        for key in ("清单", "指标"):
+            for row in data.get(key) or []:
+                if not isinstance(row, dict):
+                    continue
+                word = row.get("判定")
+                if word == "Fail":
+                    has_fail = True
+                elif word == "Pass":
+                    has_pass = True
+    if has_fail or has_pass:
+        judged = True
+    return {"judged": judged, "has_fail": has_fail, "has_pass": has_pass}
+
+
+def verdict_check(text, results):
+    """模型结论与工具事实对不上时，返回冲突描述；对得上/无事实返回 None。
+
+    只拦"说反了"，不拦"没说"：模型不发表结论是允许的。
+    """
+    facts = _verdict_facts(results)
+    if facts["judged"] is None:
+        return None
+    ng = bool(NG_CLAIM_RE.search(text))
+    ok = bool(OK_CLAIM_RE.search(text))
+    if facts["judged"] is False:
+        if (ok or ng) and not UNJUDGED_OK_RE.search(text):
+            return "本批未做合格判定，但文本声称了合格/不合格"
+        return None
+    if facts["has_fail"] and ok and not ng:
+        return "判定事实存在未通过项，但文本声称合格"
+    if not facts["has_fail"] and facts["has_pass"] and ng and not ok:
+        return "判定事实全部通过，但文本声称不合格"
+    return None
 
 # 这些字段已经在标题里说过了，直出时不再重复
 SKIP_FIELDS = ("批次id", "批次名")
@@ -130,7 +192,13 @@ def compose(text, book, results=(), names=()):
         return _fallback(book, results, names, "unknown_numbers",
                          [item["token"] for item in report["unknown"]], report)
 
+    mismatch = verdict_check(filled["text"], results)
+    if mismatch:
+        return _fallback(book, results, names, "verdict_mismatch",
+                         [mismatch], report)
+
     return {"answer": filled["text"], "mode": "prose", "numbers_ok": True,
+            "verdict_ok": True,
             "used": filled["used"], "unknown": [], "reason": "",
             "checked": report["checked"]}
 
@@ -139,5 +207,6 @@ def _fallback(book, results, names, reason, unknown, report=None):
     markdown, segments = data_dump(results, book, reason=reason)
     guard.assert_numbers(markdown, segments, names)
     return {"answer": markdown, "mode": "data", "numbers_ok": False,
+            "verdict_ok": reason != "verdict_mismatch",
             "used": [], "unknown": list(unknown), "reason": reason,
             "checked": (report or {}).get("checked", 0)}

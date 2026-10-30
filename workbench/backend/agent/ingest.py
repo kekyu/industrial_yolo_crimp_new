@@ -115,7 +115,8 @@ def attach_report(db, batch_id, out_dir, csv_path=None):
 
 
 def _ingest_core(db, samples, name, limits_path, source_csv="", image_dir=None,
-                 out_dir=None, created_at=None, results_dir="", article=""):
+                 out_dir=None, created_at=None, results_dir="", article="",
+                 prune=True):
     """核心入库逻辑：samples 已是统一指标格式。返回摘要字典。
 
     samples 每条可选带 outer / inner / file_path 三个字段（工作台批量检测、
@@ -166,7 +167,10 @@ def _ingest_core(db, samples, name, limits_path, source_csv="", image_dir=None,
             outer_json=outer_json, inner_json=inner_json,
             image_hash=sample.get("image_hash", ""))
         db.replace_metrics(sample_id, sample["metrics"])
-    db.prune_samples(batch_id, [sample["sample"] for sample in samples])
+    # prune 只对"全量重导"(整批 CSV 重灌)有意义——按本次完整名单清掉库里多余的样本。
+    # 单样本入库(复核改轮廓后保存)绝不允许 prune: 否则会把同批次其它样本误删。
+    if prune:
+        db.prune_samples(batch_id, [sample["sample"] for sample in samples])
 
     report_id, report_skipped = (None, "")
     if out_dir:
@@ -203,16 +207,19 @@ def ingest_batch(db, batch_name=None, csv_path=None, out_dir=None,
 
 def ingest_from_samples(db, samples, batch_name, limits_path=None,
                         image_dir=None, out_dir=None, source_csv="",
-                        created_at=None, results_dir="", article=""):
+                        created_at=None, results_dir="", article="",
+                        prune=True):
     """直接接工作台 measures 转成的样本列表入库。
 
     samples: [{"sample", "status", "metrics": [{name, value, unit, pass}]}]
     results_dir 透传给 upsert_batch 写进 batches.results_dir 列(复核回写用)。
     article 是端子型号: 非空时写进 batches.article 列(按型号选限值判定用)。
+    prune=False 用于"只追加/更新单条样本"的入口(复核改轮廓后保存), 防止
+    把同批次其它样本误删; 全量重导场景保持默认 True。
     """
     limits_path = Path(limits_path) if limits_path else config.LIMITS_PATH
     name = batch_name or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return _ingest_core(db, samples, name, limits_path,
                         source_csv=source_csv, image_dir=image_dir,
                         out_dir=out_dir, created_at=created_at,
-                        results_dir=results_dir, article=article)
+                        results_dir=results_dir, article=article, prune=prune)

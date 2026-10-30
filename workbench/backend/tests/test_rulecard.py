@@ -222,6 +222,11 @@ def test_batch_with_article_persists_and_uses_article_limits(tmp_path):
         assert time.time() < deadline
         time.sleep(0.05)
     assert s["article"] == "HSD-0.64"
+    # 跑批完成后不自动入库, 需像前端一样点"保存批次"才写 db
+    sv = client.post("/api/batch/" + bid + "/save",
+                     json={"batch_name": "test-hsd-article"})
+    assert sv.status_code == 200, sv.text
+    s = client.get("/api/batch/" + bid).json()
     # db 批次行记下 article
     assert db.get_batch(s["db_batch_id"])["article"] == "HSD-0.64"
     db.close()

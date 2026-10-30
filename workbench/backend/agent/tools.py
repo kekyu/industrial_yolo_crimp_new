@@ -478,17 +478,21 @@ def _artifact_failed_count(report):
 
 
 def generate_report(db, batch=None, use_llm=True, ask=None, generated_at=None,
-                    book=None):
+                    book=None, limits_id_override=None):
     """**唯一有副作用的工具**：出这份诊断报告并入库。重复出会再多一条记录。
 
     支持两种来源：
     1. 批次有 source_csv 且文件存在 → 走 ai_report.run(csv_path=...)
     2. 否则（工作台直接入库的批次）→ 从 DB 读样本，走 ai_report.run_from_samples()
+
+    limits_id_override：生成报告时人工指定用哪份限值快照（报告区选规格书）。
+    传 None 时用批次自身 limits_id。
     """
     book = book or Ledger()
     row = batch_of(db, batch)
     out_dir = config.DATA_DIR
-    limits_path, snapshot = _limits_for_report(db, row, out_dir)
+    limits_path, snapshot = _limits_for_report(db, row, out_dir,
+                                               limits_id_override)
 
     csv_path = Path(row["source_csv"]) if row.get("source_csv") else None
     if csv_path and csv_path.is_file():
@@ -522,7 +526,7 @@ def generate_report(db, batch=None, use_llm=True, ask=None, generated_at=None,
             "限值来源": book.wrap(artifact["limits"]["source"], source="report.limits"),
             "报告文件": book.wrap(artifact.get("source", ""), source="report.source")}
     if snapshot:
-        data["说明"] = ("判定用的是这批导入时那份限值快照，已落成 %s —— "
+        data["说明"] = ("判定用的是这份限值快照，已落成 %s —— "
                         "保证报告和库里的判定同源。" % SNAPSHOT_NAME)
     if skipped:
         data["入库说明"] = skipped
@@ -530,10 +534,12 @@ def generate_report(db, batch=None, use_llm=True, ask=None, generated_at=None,
                    data, book)
 
 
-def _limits_for_report(db, row, out_dir):
-    """出报告用哪份限值：**库里的快照优先**，没有快照才退回随包的那份文件。"""
-    if row["limits_id"]:
-        snapshot = db.get_limits(row["limits_id"])
+def _limits_for_report(db, row, out_dir, limits_id_override=None):
+    """出报告用哪份限值：**人工指定/库里快照优先**，没有才退回随包的那份文件。"""
+    sid = (limits_id_override if limits_id_override is not None
+           else row["limits_id"])
+    if sid:
+        snapshot = db.get_limits(sid)
         if snapshot:
             path = Path(out_dir) / SNAPSHOT_NAME
             path.write_text(snapshot["content_json"], encoding="utf-8")
