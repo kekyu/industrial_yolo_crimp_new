@@ -28,8 +28,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
-from workbench.backend.ai import (ai_config, ai_report, judgment, llm, metrics,
-                                  rulecard, second_opinion)
+from workbench.backend.ai import (ai_config, ai_report, evidence, judgment,
+                                  llm, metrics, rulecard, second_opinion)
 from workbench.backend.agent import assistant, ingest, store
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
@@ -141,6 +141,30 @@ def _judge_measures(measures, article, status='ok'):
     return info, limits, structured
 
 
+def _attach_evidence(res, article='', limits=None):
+    """给检测结果挂 E1–E5 证据卡，并用真实证据状态刷新判定卡。
+
+    判定卡先出结论，证据卡再补"哪几路证据用到了"。E1 的立场跟随 verdict：
+    判 NG 时当前检测证据是"反对合格"的那一方，判 OK 时是支持方。
+    证据构建失败不影响检测结果本身，只记日志。
+    """
+    try:
+        verdict = (res.get('structured_judgment') or {}).get('verdict')
+        cards = evidence.build_evidence(
+            res, article=article, limits=limits,
+            limits_path=evidence.limits_path_for(article),
+            model_path=MODEL_PATH,
+            model_ready=getattr(app.state, 'model', None) is not None,
+            store=getattr(app.state, 'store', None),
+            verdict=verdict)
+        res['evidence'] = cards
+        if res.get('structured_judgment'):
+            res['structured_judgment']['evidence_status'] = \
+                evidence.status_map(cards)
+    except Exception:
+        log.exception('证据卡构建失败，本次只返回判定卡')
+
+
 def _image_hash(content):
     """原图字节指纹（SHA-256 hex）。同一张图改名/换批次再传, 指纹不变——
     这就是"再次上传复用上次编辑轮廓"的匹配键。"""
@@ -187,6 +211,7 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
             raise HTTPException(500, '分析失败, 请查看后端窗口日志')
     res['image_hash'] = image_hash
     res['reused'] = reused
+    _limits = None
     if res.get('measures'):
         info, _limits, structured = _judge_measures(
             res['measures'], article,
@@ -196,6 +221,7 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
     else:
         res['judgment'] = None
         res['structured_judgment'] = None
+    _attach_evidence(res, article, _limits)
     return res
 
 
@@ -284,6 +310,7 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...),
         raise HTTPException(500, '重测失败, 请查看后端窗口日志')
     res['image_hash'] = _image_hash(content)
     res['reused'] = None
+    _limits = None
     if res.get('measures'):
         info, _limits, structured = _judge_measures(
             res['measures'], article,
@@ -293,6 +320,7 @@ def remeasure(file: UploadFile = File(...), outer: str = Form(...),
     else:
         res['judgment'] = None
         res['structured_judgment'] = None
+    _attach_evidence(res, article, _limits)
     return res
 
 
