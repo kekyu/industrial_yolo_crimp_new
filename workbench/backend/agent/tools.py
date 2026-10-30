@@ -495,10 +495,15 @@ def generate_report(db, batch=None, use_llm=True, ask=None, generated_at=None,
                                                limits_id_override)
 
     csv_path = Path(row["source_csv"]) if row.get("source_csv") else None
+    # 批次身份块：报告抬头要写明"哪个批次"，PDF 缩略图也按这个批次取样本
+    batch_meta = {"no": "#%s" % row["id"], "name": row["name"],
+                  "created_at": row.get("created_at") or ""}
+    params = {"article": str(row.get("article") or "")}
     if csv_path and csv_path.is_file():
         result = ai_report.run(csv_path=csv_path, out_dir=out_dir,
                                limits_path=limits_path, use_llm=use_llm, ask=ask,
-                               generated_at=generated_at)
+                               generated_at=generated_at, batch=batch_meta,
+                               params=params)
     else:
         # 工作台直接入库的批次：从 DB 读样本
         samples = _samples_of(db, row["id"])
@@ -508,7 +513,8 @@ def generate_report(db, batch=None, use_llm=True, ask=None, generated_at=None,
                                             limits_path=limits_path,
                                             use_llm=use_llm, ask=ask,
                                             generated_at=generated_at,
-                                            source="batch_%s" % row["id"])
+                                            source="batch_%s" % row["id"],
+                                            batch=batch_meta, params=params)
 
     artifact = result["artifact"]
     report_id, skipped = ingest.attach_report(db, row["id"], out_dir)

@@ -31,7 +31,8 @@ from fastapi.staticfiles import StaticFiles
 
 from workbench.backend import engine
 from workbench.backend.ai import (ai_config, ai_report, evidence, judgment,
-                                  llm, metrics, rulecard, second_opinion)
+                                  llm, metrics, report_pdf, rulecard,
+                                  second_opinion)
 from workbench.backend.agent import (answer, assistant, ingest, regression,
                                      store, tools, trace)
 
@@ -594,6 +595,11 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
             ext = 'jpg' if mime == 'jpeg' else mime
             (out_dir / f'{f.stem}.{ext}').write_bytes(
                 base64.b64decode(uri.split(',', 1)[1]))
+            # 原图另存一份：报告缩略图与人工复核都用它（上传临时文件重启后会失效）
+            originals = out_dir / 'originals'
+            originals.mkdir(parents=True, exist_ok=True)
+            original_path = originals / f'{f.stem}.{ext}'
+            original_path.write_bytes(file_bytes)
             # labels: 成功检测(outer 不为 None)才写 YOLO seg txt 到 out_dir/labels/,
             # 供回流训练。失败独立 try/except, 不影响 PNG/CSV/入库
             if res['outer'] is not None:
@@ -618,7 +624,7 @@ def _batch_worker(batch_id, files, out_dir, csv_path, model, imgsz, batch_name,
                          cal['bt_px'] if cal else '',
                          cal['mm_per_pixel'] if cal else '', status])
             samples_meta.append({
-                'sample': res['sample'], 'file_path': str(f),
+                'sample': res['sample'], 'file_path': str(original_path),
                 'outer': res['outer'], 'inner': res['inner'],
                 'status': res['status'], 'measures': res['measures'],
                 'image_hash': file_hash,
@@ -1260,6 +1266,24 @@ def get_report(batch_id: int):
             'created_at': report['created_at'],
             'llm_used': report['llm_used'], 'llm_model': report['llm_model'],
             'guard_ok': report['guard_ok']}
+
+
+@app.get('/api/report/{batch_id}/pdf')
+def get_report_pdf(batch_id: int):
+    """导出该批最新诊断报告为 PDF：正文每样一行缩略图，离线也能看。"""
+    db = _store()
+    if db.get_batch(batch_id) is None:
+        raise HTTPException(404, f'批次 {batch_id} 不存在')
+    try:
+        path = report_pdf.build_from_report(db, batch_id, ai_config.DATA_DIR)
+    except Exception:
+        log.exception('生成报告 PDF 失败')
+        raise HTTPException(500, '生成报告 PDF 失败, 请查看后端窗口日志')
+    if path is None:
+        raise HTTPException(404, '该批次还没有诊断报告')
+    return FileResponse(path, media_type='application/pdf',
+                        filename='crimp_report_%d.pdf' % batch_id,
+                        content_disposition_type='inline')
 
 
 @app.post('/api/chat')

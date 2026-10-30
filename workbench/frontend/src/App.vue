@@ -578,6 +578,7 @@ const chatInput = ref('')
 const chatBusy = ref(false)
 const chatMessages = ref([])          // [{role, content}]
 const reportMd = ref('')              // 诊断报告 markdown
+const reportBatchId = ref(null)       // 当前预览的批次（PDF 预览按批次取）
 const reportLoading = ref(false)
 const reportDialog = ref(false)
 const aiConfigOk = ref(false)         // 有没有配 API key
@@ -675,6 +676,7 @@ async function generateReport() {
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
     const data = await res.json()
     reportMd.value = data.markdown || ''
+    reportBatchId.value = data.batch_id
     reportDialog.value = true
     ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
   } catch (e) {
@@ -700,6 +702,7 @@ async function generateBatchReport() {
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
     const data = await res.json()
     reportMd.value = data.markdown || ''
+    reportBatchId.value = data.batch_id
     reportDialog.value = true
     ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
     await loadBatches()
@@ -743,6 +746,15 @@ function downloadReport() {
   a.download = 'ai_report.md'
   a.click()
   URL.revokeObjectURL(a.href)
+}
+
+// 导出 PDF：正文每样一行缩略图，离线也能看
+function downloadReportPdf() {
+  if (!reportBatchId.value) return
+  const a = document.createElement('a')
+  a.href = '/api/report/' + reportBatchId.value + '/pdf'
+  a.download = 'crimp_report_' + reportBatchId.value + '.pdf'
+  a.click()
 }
 
 onMounted(() => { window.addEventListener('keydown', onKeydown); loadBatches(); loadAiConfig(); loadRuleCards(); loadFeatures(); loadRecords(); loadHealth(); loadStats(); tryRestoreBatch() })
@@ -1582,13 +1594,15 @@ function reviewTagType(status) {
       </p>
     </el-dialog>
 
-    <!-- 诊断报告预览 -->
-    <el-dialog v-model="reportDialog" title="压接质量诊断报告" width="70%" top="5vh">
+    <!-- 诊断报告预览（PDF：正文每样一行缩略图） -->
+    <el-dialog v-model="reportDialog" title="压接质量诊断报告" width="82%" top="4vh">
       <template #footer>
+        <el-button type="primary" @click="downloadReportPdf">下载 PDF</el-button>
         <el-button @click="downloadReport">下载 Markdown</el-button>
-        <el-button type="primary" @click="reportDialog = false">关闭</el-button>
+        <el-button @click="reportDialog = false">关闭</el-button>
       </template>
-      <pre class="report-md">{{ reportMd }}</pre>
+      <iframe v-if="reportBatchId" class="report-pdf"
+              :src="'/api/report/' + reportBatchId + '/pdf'"></iframe>
     </el-dialog>
   </div>
 </template>
@@ -1862,10 +1876,9 @@ function reviewTagType(status) {
 }
 .review-hint { color: #8b93a7; font-size: 11px; }
 
-/* ---- 报告预览 ---- */
-.report-md {
-  background: #fafafa; padding: 16px; border-radius: 6px;
-  max-height: 70vh; overflow: auto; font-family: monospace; font-size: 13px;
-  white-space: pre-wrap; word-break: break-word; line-height: 1.6;
+/* ---- 报告预览（PDF） ---- */
+.report-pdf {
+  width: 100%; height: 72vh; border: 1px solid #d9e0ea; border-radius: 6px;
+  background: #fff;
 }
 </style>

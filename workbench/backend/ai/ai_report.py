@@ -65,7 +65,7 @@ def build_json_artifact(samples, judgement, generated_at, source, limits_source,
 
 
 def make_report(samples, judgement, generated_at, source, limits_source,
-                prose=None, llm_info=None, stat=None):
+                prose=None, llm_info=None, stat=None, batch=None, params=None):
     """渲染 + 校验。返回字典；校验不过就退回纯模板再出一遍。"""
     names = [sample["sample"] for sample in samples]
     llm_info = dict(llm_info or {"used": False, "model": "", "attempts": 0,
@@ -75,7 +75,9 @@ def make_report(samples, judgement, generated_at, source, limits_source,
     def render(text):
         return narrative.render_batch(samples, judgement, generated_at, source,
                                       limits_source, prose=text,
-                                      llm_reason=llm_info["reason"])
+                                      llm_reason=llm_info["reason"],
+                                      batch=batch, params=params,
+                                      llm_info=llm_info)
 
     markdown, segments = render(prose)
     guard_report = guard.check(markdown, segments, names)
@@ -93,6 +95,8 @@ def make_report(samples, judgement, generated_at, source, limits_source,
 
     artifact = build_json_artifact(samples, judgement, generated_at, source,
                                    limits_source, stat, llm_info, guard_report)
+    artifact["batch"] = dict(batch or {})
+    artifact["params"] = dict(params or {})
     artifact["markdown"] = markdown
     artifact["segments"] = segments
     return artifact
@@ -123,7 +127,8 @@ def _limits_source_text(limits, limits_path):
 
 
 def _run_core(samples, limits, unit, generated_at, source, limits_path,
-              out_dir, use_llm, ask, model, base_url, api_key, timeout, use_proxy):
+              out_dir, use_llm, ask, model, base_url, api_key, timeout,
+              use_proxy, batch=None, params=None):
     """核心流程：samples 已是统一指标格式。返回结果字典。"""
     judgement = metrics.apply_limits(samples, limits, unit)
     stat = narrative.counts(samples)
@@ -152,7 +157,7 @@ def _run_core(samples, limits, unit, generated_at, source, limits_path,
 
     artifact = make_report(samples, judgement, generated_at, source,
                            limits_source, prose=prose, llm_info=llm_info,
-                           stat=stat)
+                           stat=stat, batch=batch, params=params)
     md_path, json_path = write_artifacts(artifact, out_dir)
     return {"artifact": artifact, "md_path": md_path, "json_path": json_path,
             "samples": samples, "judgement": judgement, "stat": stat}
@@ -160,7 +165,7 @@ def _run_core(samples, limits, unit, generated_at, source, limits_path,
 
 def run(csv_path=None, out_dir=None, limits_path=None, use_llm=True,
         ask=None, generated_at=None, model=None, base_url=None,
-        api_key=None, timeout=None, use_proxy=True):
+        api_key=None, timeout=None, use_proxy=True, batch=None, params=None):
     """从 CSV 跑一遍完整流程（agent 的 generate_report 工具用）。"""
     csv_path = Path(csv_path or (config.DATA_DIR / CSV_NAME))
     if not csv_path.is_file():
@@ -174,13 +179,13 @@ def run(csv_path=None, out_dir=None, limits_path=None, use_llm=True,
     unit = metrics.unit_of(samples)
     return _run_core(samples, limits, unit, generated_at, str(csv_path),
                      limits_path, out_dir, use_llm, ask, model, base_url,
-                     api_key, timeout, use_proxy)
+                     api_key, timeout, use_proxy, batch=batch, params=params)
 
 
 def run_from_samples(samples, out_dir=None, limits_path=None, use_llm=True,
                      ask=None, generated_at=None, source="workbench",
                      model=None, base_url=None, api_key=None, timeout=None,
-                     use_proxy=True):
+                     use_proxy=True, batch=None, params=None):
     """直接接工作台 measures 转成的样本列表（统一指标格式）。
 
     samples: [{"sample", "status", "metrics": [{name, value, unit, pass}]}]
@@ -194,4 +199,4 @@ def run_from_samples(samples, out_dir=None, limits_path=None, use_llm=True,
     unit = metrics.unit_of(samples)
     return _run_core(samples, limits, unit, generated_at, source,
                      limits_path, out_dir, use_llm, ask, model, base_url,
-                     api_key, timeout, use_proxy)
+                     api_key, timeout, use_proxy, batch=batch, params=params)

@@ -16,6 +16,10 @@ import statistics
 
 from workbench.backend.ai import guard
 from workbench.backend.ai import metrics
+from workbench.backend.ai.evidence import KNOWLEDGE
+
+# 报告里的批次漂移阈值，与判定卡 E2 的 AW 阈值（judgment.DRIFT_DEG）保持一致。
+DRIFT_AW_DEG = 2.0
 
 # 模型没被调用时，正文里不能出现原因码（"http_500" 里的 500 是数字）。
 # 所以这里把原因码翻成不含数字的中文短语，原始 code 只进 ai_report.json。
@@ -212,11 +216,32 @@ def _verdict(metric, applied):
     return VERDICT_TEXT[metric["pass"]]
 
 
+def _status_text(status):
+    """试样测量状态的人话。ok 是唯一成功值，其余原样带上。"""
+    if status == "ok":
+        return "测量成功"
+    return "测量失败（%s）" % (status or "未知原因")
+
+
+def _basis_text(metric, applied):
+    """这项是按什么判的：内置规则 / 规格限值 / 没判。"""
+    if metric.get("rule"):
+        return "αw 内置规则"
+    if metric.get("pass") == metrics.UNKNOWN:
+        return "未判定"
+    if applied and metric.get("limit") is not None:
+        return "限值（上限）" if metric.get("kind") == "upper" else "限值（下限）"
+    return "—"
+
+
 def render_batch(samples, judgement, generated_at, source, limits_source,
-                 prose=None, llm_reason=""):
+                 prose=None, llm_reason="", batch=None, params=None,
+                 llm_info=None):
     """渲染整批报告，返回 (markdown, segments)。
 
     judgment 来自 metrics.apply_limits；prose 为 None 表示没调用模型。
+    batch 为批次行（id/name/created_at），无则省略批次块；
+    params 为该次生成的参数（模型/imgsz 等），无则打印"未记录"。
     """
     book = Locked([sample["sample"] for sample in samples])
     numbers = numbering(samples)
@@ -227,9 +252,20 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
     book.raw("# 压接质量诊断报告")
     book.blank()
     book.add("- 生成时间：%s", generated_at)
+    if batch:
+        book.add("- 批次：%s %s（%d 个试样）",
+                 batch.get("no") or "", batch.get("name") or "", len(samples))
+        if batch.get("created_at"):
+            book.add("- 批次时间：%s", batch["created_at"])
     book.add("- 数据来源：%s（%d 行）", source, len(samples))
     book.add("- 判定单位：%s", judgement["unit"])
     book.add("- 限值来源：%s", limits_source)
+    if params:
+        used = bool((llm_info or {}).get("used"))
+        book.add("- 生成参数：判定型号 %s · 语言模型 %s",
+                 params.get("article") or "未指定（全局限值）",
+                 ("已使用（%s）" % (llm_info or {}).get("model", ""))
+                 if used else "未使用")
     book.raw("- 说明：引用块（> 开头）里的文字由语言模型撰写；"
              "所有数字均由程序按上游输出写入，并经逐位一致校验。")
     book.blank()
@@ -261,9 +297,32 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
                      "%d 项未通过。", "%g" % aw_rule.get("threshold", 30.0),
                      aw_rule.get("failed", 0))
     book.blank()
+    if applied:
+        if stat["failed"]:
+            book.add("- 批次结论：存在不合格（%d 项未通过，涉及 %d 个试样）。",
+                     stat["failed"], stat["failed_samples"])
+        else:
+            book.raw("- 批次结论：合格（未发现未通过的指标项）。")
+    else:
+        book.raw("- 批次结论：未判定（本次没有可用的合格判定依据）。")
+    book.blank()
 
-    # ---- 二、超标项 ----
-    book.raw("## 二、超标项")
+    # ---- 二、试样一览（一行一个试样；PDF 版此处带缩略图） ----
+    book.raw("## 二、试样一览")
+    book.blank()
+    for index, sample in enumerate(samples):
+        if sample["metrics"]:
+            book.add("- %s `%s` · %s · %d 项指标",
+                     numbers[index], sample["sample"],
+                     _status_text(sample["status"]), len(sample["metrics"]))
+        else:
+            book.add("- %s `%s` · %s · 未产生指标",
+                     numbers[index], sample["sample"],
+                     _status_text(sample["status"]))
+    book.blank()
+
+    # ---- 三、超标项 ----
+    book.raw("## 三、超标项")
     book.blank()
     failed = [(i, sample, metric)
               for i, sample in enumerate(samples)
@@ -282,23 +341,23 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
             book.add("%s：%s", numbers[index], _verdict_sentence(sample["sample"], metric))
         book.blank()
 
-    # ---- 三、其他检测结果 ----
-    book.raw("## 三、其他检测结果")
+    # ---- 四、其他检测结果 ----
+    book.raw("## 四、其他检测结果")
     book.blank()
-    book.raw("| 序号 | 试样 | 指标 | 数值 | 单位 | 判定 |")
-    book.raw("|---|---|---|---|---|---|")
+    book.raw("| 序号 | 试样 | 指标 | 数值 | 单位 | 判定 | 判定依据 |")
+    book.raw("|---|---|---|---|---|---|---|")
     for index, sample in enumerate(samples):
         if not sample["metrics"]:
             continue
         for metric in sample["metrics"]:
-            book.add("| %s | `%s` | %s | %s | %s | %s |",
+            book.add("| %s | `%s` | %s | %s | %s | %s | %s |",
                      numbers[index], sample["sample"], metric["name"],
                      metric["value"], metric["unit"],
-                     _verdict(metric, applied))
+                     _verdict(metric, applied), _basis_text(metric, applied))
     book.blank()
 
-    # ---- 四、成因建议 ----
-    book.raw("## 四、成因建议")
+    # ---- 五、成因建议 ----
+    book.raw("## 五、成因建议")
     book.blank()
     book.raw("### 成因分析")
     book.blank()
@@ -321,15 +380,53 @@ def render_batch(samples, judgement, generated_at, source, limits_source,
             book.raw("- %s" % item)
     book.blank()
 
-    # ---- 五、未参与判定的试样（有才写） ----
+    # ---- 六、未参与判定的试样（有才写） ----
     broken = [(i, sample) for i, sample in enumerate(samples)
               if not sample["metrics"]]
     if broken:
-        book.raw("## 五、未参与判定的试样")
+        book.raw("## 六、未参与判定的试样")
         book.blank()
         for index, sample in broken:
             book.add("%s：`%s` 测量失败（%s），未产生指标。",
                      numbers[index], sample["sample"], sample["status"])
         book.blank()
+
+    # ---- 七、批次趋势与知识条款 ----
+    book.raw("## 七、批次趋势与知识条款")
+    book.blank()
+    book.raw("### 批次趋势（历史序列）")
+    book.blank()
+    aw = []
+    for index, sample in enumerate(samples):
+        for metric in sample["metrics"]:
+            if metric["name"] == "AW":
+                try:
+                    aw.append((numbers[index], float(metric["value"])))
+                except ValueError:
+                    continue
+    aw.sort(key=lambda item: item[0])
+    if len(aw) >= 2:
+        delta = aw[-1][1] - aw[0][1]
+        state = "漂移" if abs(delta) >= DRIFT_AW_DEG else "稳定"
+        book.add("本批 %d 个试样含支撑角数据，αw 从 %s° 变到 %s°，"
+                 "累计变化 %.2f°，阈值 %.2f°，判定：%s。",
+                 len(aw), "%g" % aw[0][1], "%g" % aw[-1][1], delta,
+                 DRIFT_AW_DEG, state)
+    else:
+        book.add("本批含支撑角数据的试样为 %d 个，样本不足两个，不判批次漂移。",
+                 len(aw))
+    book.blank()
+    book.raw("### 工艺知识条款")
+    book.blank()
+    book.raw("以下条款仅用于解释，不参与合格判定。")
+    book.blank()
+    for item in KNOWLEDGE:
+        book.add("- %s · %s：%s（来源：%s）",
+                 item["id"], item["title"], item["text"], item["source"])
+    book.blank()
+    book.raw("---")
+    book.raw("*本报告由压接质量工作台自动生成，用于辅助判定；"
+             "最终结论以人工复核为准。*")
+    book.blank()
 
     return book.markdown(), book.segments
