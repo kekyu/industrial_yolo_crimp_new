@@ -157,7 +157,7 @@ def _judge_measures(measures, article, status='ok', model_ready=True,
 
 
 def _attach_evidence(res, article='', limits=None, store=None,
-                     limits_path=_AUTO, model_ready=None):
+                     limits_path=_AUTO, model_ready=None, batch_id=None):
     """给检测结果挂 E1–E5 证据卡，并用真实证据状态刷新判定卡。
 
     判定卡先出结论，证据卡再补"哪几路证据用到了"。E1 的立场跟随 verdict：
@@ -168,6 +168,8 @@ def _attach_evidence(res, article='', limits=None, store=None,
     用 app.state.store 与型号限值路径。
     E2 的批次序列顺带算一次漂移趋势，写进判定卡的 trend 字段——它只是
     "证据侧观察"，不参与 verdict，verdict 仍由规则引擎给出。
+    batch_id 为 None（单图检测没有批次归属）时不算变化量，trend 标不可用，
+    避免把不同样本之间的差异误报成"批次内漂移"。
     """
     try:
         verdict = (res.get('structured_judgment') or {}).get('verdict')
@@ -183,15 +185,23 @@ def _attach_evidence(res, article='', limits=None, store=None,
             model_path=MODEL_PATH,
             model_ready=model_ready,
             store=store,
-            verdict=verdict)
+            verdict=verdict,
+            batch_id=batch_id)
         res['evidence'] = cards
         if res.get('structured_judgment'):
             res['structured_judgment']['evidence_status'] = \
                 evidence.status_map(cards)
             e2 = next((c for c in cards if c.get('id') == 'E2'), None) or {}
-            deltas = (e2.get('payload') or {}).get('deltas') or {}
-            res['structured_judgment']['trend'] = judgment.trend_from_history(
-                deltas, enough=(e2.get('status') == 'ok'))
+            payload = e2.get('payload') or {}
+            deltas = payload.get('deltas') or {}
+            if payload.get('scope') == 'batch':
+                trend = judgment.trend_from_history(
+                    deltas, enough=(e2.get('status') == 'ok'))
+            else:
+                trend = judgment.trend_from_history(
+                    {}, enough=False,
+                    note='历史记录无批次归属，不参与漂移判定')
+            res['structured_judgment']['trend'] = trend
     except Exception:
         log.exception('证据卡构建失败，本次只返回判定卡')
 
@@ -439,7 +449,8 @@ def _regression_runner(case):
             res, case.get('article', ''), used, store=db,
             limits_path=(evidence.limits_path_for(case.get('article', ''))
                          if case.get('limits_mode') == 'article' else None),
-            model_ready=MODEL_PATH.is_file())
+            model_ready=MODEL_PATH.is_file(),
+            batch_id=0 if db is not None else None)
         _record_trace(res, case.get('article', ''))
     finally:
         if db is not None:

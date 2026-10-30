@@ -991,7 +991,15 @@ function reviewTagType(status) {
                 {{ analyzing ? '检测中…' : '上传图片检测' }}
               </el-button>
             </el-upload>
-            <span class="toolbar-hint">上传压接截面原图 → 自动完成 YOLO 检测、尺寸测量与 AI 复核</span>
+            <el-select v-model="batchArticle" class="single-article"
+                       placeholder="端子型号（按规格限值判定）"
+                       clearable filterable allow-create default-first-option
+                       size="small" :disabled="analyzing || editing">
+              <el-option v-for="c in ruleCards" :key="c.article"
+                         :label="c.article + (c.limits_ready ? '' : '（限值未就绪）')"
+                         :value="c.article" :disabled="!c.limits_ready" />
+            </el-select>
+            <span class="toolbar-hint">上传压接截面原图 → 自动完成 YOLO 检测、尺寸测量与 AI 复核；选型号按该规格（mm）判定，留空则用全局限值</span>
           </div>
           <el-row :gutter="16" class="main">
             <el-col :span="16">
@@ -1636,6 +1644,7 @@ function reviewTagType(status) {
 .stats-title-sub { font-size: 11px; color: #9aa4b2; letter-spacing: 0.12em; }
 .stats-refresh { margin-left: auto; }
 .toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.single-article { width: 240px; flex: none; }
 .toolbar-hint { font-size: 12px; color: #8b93a7; }
 .main { margin-top: 0; }
 .img-card { min-height: 480px; }

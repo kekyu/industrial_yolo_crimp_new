@@ -22,6 +22,9 @@ from pathlib import Path
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 DEFAULT_DB = Path(__file__).resolve().parent.parent.parent / "data" / "crimp.db"
 
+# detection_trend 的 batch_id 默认值：不按批次过滤（调用方要按批次时显式传）
+_ANY_BATCH = object()
+
 # find_metrics 的比较符白名单。**比较符只能拼进 SQL**——占位符顶不了运算符的位置，
 # 所以这里用一张封闭的表把可选项钉死，表外的一律拒绝。这就是防注入的那道门。
 OP_SQL = (">", ">=", "<", "<=", "=")
@@ -542,12 +545,28 @@ class Store:
                 ' WHERE created_at LIKE ?', (prefix + '%',)).fetchone()['n']
         return n or 0
 
-    def detection_trend(self, limit=50):
-        """最近确认记录的尺寸序列(时间正序, 老在前)。ch/cw/la/aw 缺测为 None。"""
+    def detection_trend(self, limit=50, article=None, batch_id=_ANY_BATCH):
+        """最近确认记录的尺寸序列(时间正序, 老在前)。ch/cw/la/aw 缺测为 None。
+
+        article 非空时只取该型号；batch_id 显式传入时只取该批次
+        （None 表示"无批次归属"的记录）。
+        漂移趋势必须限定在同一批次，否则算出来的是不同样本/型号之间的差异。
+        """
+        conds, args = [], []
+        if article:
+            conds.append('article = ?')
+            args.append(article)
+        if batch_id is not _ANY_BATCH:
+            if batch_id is None:
+                conds.append('batch_id IS NULL')
+            else:
+                conds.append('batch_id = ?')
+                args.append(batch_id)
+        where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
         with self._lock:
             rows = list(self.conn.execute(
-                'SELECT created_at, ch, cw, la, aw FROM detection_records'
-                ' ORDER BY id DESC LIMIT ?', (limit,)))
+                'SELECT created_at, ch, cw, la, aw FROM detection_records%s'
+                ' ORDER BY id DESC LIMIT ?' % where, (*args, limit)))
         trend = []
         for r in reversed(rows):
             stamp = r['created_at']

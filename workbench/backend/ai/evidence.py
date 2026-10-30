@@ -124,7 +124,14 @@ def _e1_current(analysis, verdict=None):
         limitations=notes)
 
 
-def _e2_history(store, limit=50):
+def _e2_history(store, limit=50, article=None, batch_id=None):
+    """批次历史证据卡。
+
+    只有拿到 batch_id（同一批次）才计算尺寸变化量并参与漂移判定；
+    单图检测没有批次归属，窗口里混的是不同样本/型号，差值不是"漂移"，
+    因此 scope=global 时只展示历史，不给 deltas。
+    """
+    scope = "batch" if batch_id is not None else "global"
     if store is None:
         return _card("E2", "history", "批次历史", UNAVAILABLE,
                      "detection_records（未连接）", "batch",
@@ -132,7 +139,8 @@ def _e2_history(store, limit=50):
                      limitations=["未连接人工确认数据库"])
 
     try:
-        points = store.detection_trend(limit=limit)
+        points = store.detection_trend(limit=limit, article=article or None,
+                                       batch_id=batch_id)
         stats = store.detection_stats()
     except Exception as exc:                       # 库坏了不能拖垮检测
         return _card("E2", "history", "批次历史", UNAVAILABLE,
@@ -142,20 +150,28 @@ def _e2_history(store, limit=50):
 
     enough = len(points) >= 2
     deltas = {}
-    for key in ("ch", "cw", "la", "aw"):
-        values = [p.get(key) for p in points if p.get(key) is not None]
-        if len(values) >= 2:
-            deltas[key] = round(values[-1] - values[0], 2)
+    if scope == "batch":
+        for key in ("ch", "cw", "la", "aw"):
+            values = [p.get(key) for p in points if p.get(key) is not None]
+            if len(values) >= 2:
+                deltas[key] = round(values[-1] - values[0], 2)
     notes = [] if enough else ["已确认记录不足 2 条，无法形成趋势"]
-    summary = ("近 %d 条记录，尺寸变化 %s" % (len(points), deltas)
-               if enough else "无可用历史")
+    if scope == "global":
+        notes.append("历史记录无批次归属，本卡只作查看，不参与漂移判定")
+    if enough and scope == "batch":
+        summary = "同批次近 %d 条记录，尺寸变化 %s" % (len(points), deltas)
+    elif enough:
+        summary = "近 %d 条记录（无批次归属，不判漂移）" % len(points)
+    else:
+        summary = "无可用历史"
     return _card(
         "E2", "history", "批次历史", OK if enough else UNAVAILABLE,
         "detection_records（人工确认入库）", "batch",
         retrieved_at=points[-1].get("time") if points else None,
         stance="neutral" if enough else UNAVAILABLE,
         summary=summary,
-        payload={"window": {"size": limit, "used": len(points),
+        payload={"scope": scope,
+                 "window": {"size": limit, "used": len(points),
                             "from": points[0]["time"] if points else None,
                             "to": points[-1]["time"] if points else None},
                  "points": points, "deltas": deltas,
@@ -219,11 +235,11 @@ def _e5_knowledge():
 
 def build_evidence(analysis=None, article="", limits=None, limits_path=None,
                    model_path=None, model_ready=True, store=None,
-                   verdict=None, history_limit=50):
+                   verdict=None, history_limit=50, batch_id=None):
     """组装 E1–E5 证据卡，顺序固定。"""
     return [
         _e1_current(analysis, verdict),
-        _e2_history(store, history_limit),
+        _e2_history(store, history_limit, article=article, batch_id=batch_id),
         _e3_spec(article, limits, limits_path),
         _e4_model(model_path, model_ready),
         _e5_knowledge(),

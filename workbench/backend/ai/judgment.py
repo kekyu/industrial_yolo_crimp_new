@@ -66,15 +66,17 @@ def limits_inconsistent(limits):
     return False
 
 
-def trend_from_history(deltas, enough=True):
+def trend_from_history(deltas, enough=True, note=None):
     """批次漂移判定：按各指标的阈值归一后取最大偏离项。
 
     deltas 来自 E2 证据卡的 {ch/cw/la/aw: 末值 - 首值}。单位不同的指标
-    不直接比绝对值，先除以各自阈值再比。
+    不直接比绝对值，先除以各自阈值再比。deltas 只有同一批次内才算得出，
+    没有批次归属时调用方传空并给出 note，这里一律标 unavailable。
     """
     if not enough or not deltas:
         return {"status": "unavailable", "metric": None, "delta": None,
-                "threshold": None, "note": "已确认记录不足，无法形成趋势"}
+                "threshold": None,
+                "note": note or "已确认记录不足，无法形成趋势"}
     scored = {}
     for key, delta in deltas.items():
         limit = _DRIFT_THRESHOLD.get(key)
