@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d C:\IndustrialYOLO
+cd /d %~dp0..
 if not exist "models\best.onnx" (
   echo [错误] 找不到 models\best.onnx
   echo 先运行 _ssh_export_onnx.py 从远程下载, 或手动把 .onnx 放到 models\ 目录
