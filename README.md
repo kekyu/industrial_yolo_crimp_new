@@ -70,7 +70,7 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 .venv\Scripts\python.exe -m uvicorn workbench.backend.app:app --port 8765
 ```
 
-降级后的能力：检测/测量/判定/报告/回归全部可用；AI 问答提示服务未配置，视觉二诊开关置灰，报告"成因建议"段落走本地模板。不会出现白屏或崩溃。
+降级后的能力：检测/测量/判定/报告/回归全部可用；AI 问答仍可提问，但回答改为**本地工具直出数据**，顶部注明「模型的话没能通过校验：模型没有给出内容」；视觉二诊开关置灰，报告"成因建议"段落走本地模板。不会出现白屏或崩溃。
 
 ### Linux 额外一步：确认有中文字体（否则 PDF 报告中文变方块）
 
@@ -105,7 +105,7 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 
 | 变量名 | 是否必填 | 作用 | 不填会怎样 |
 |---|---|---|---|
-| `CRIMP_LLM_API_KEY` | 可选 | DeepSeek 语言模型（AI 问答、报告润色） | AI 问答不可用，判定不受影响 |
+| `CRIMP_LLM_API_KEY` | 可选 | DeepSeek 语言模型（AI 问答、报告润色） | AI 问答退回本地工具直出数据（无模型解释），判定不受影响 |
 | `CRIMP_QWEN_API_KEY` | 可选 | Qwen 视觉模型（规格书识别） | 规格书建档不可用 |
 | `CRIMP_VLM_SECOND_OPINION` | 可选 | 外部视觉二诊服务端总开关，填 `1` 开启 | 二诊只能走本地规则，不联网发图 |
 
@@ -144,7 +144,7 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 - [ ] 服务启动，终端无报错 → 期望看到：`INFO:     Application startup complete.` 与 `INFO:     Uvicorn running on http://127.0.0.1:8765`。模型加载成功的 `模型就绪` 日志被 uvicorn 默认日志级别屏蔽、终端不打印，以首页顶栏 `YOLO SEG` 显示绿色「无异常」为准
 - [ ] 打开首页 → 期望看到：CrimpVision 工作台，顶栏 `SYSTEM ONLINE` 为绿色，左侧导航含单图检测／批量检测／历史记录／数据面板／数据管理／质量看板／检测追溯／固定回归 8 项
 - [ ] 单图检测 → 操作：上传一张压接切片图；期望：出轮廓叠图 + Ch/Cw/αw/La/Bt 数值 + 判定卡
-- [ ] 降级场景 → 操作：不配任何密钥直接启动；期望：AI 问答给出"未配置"提示，判定照常
+- [ ] 降级场景 → 操作：不配任何密钥直接启动，在 AI 问答里问「这批一共有多少样本、多少项指标？」；期望：回答顶部为「**以下是工具直接查到的数据**（模型的话没能通过校验：模型没有给出内容）」，下方仍给出批次汇总与指标表，判定卡照常显示
 - [ ] 数据留痕 → 期望：批量检测后在"历史"页看到批次记录，可一键生成 PDF 报告；PDF 内中文正常显示、试样图片位置有缩略图（不是灰色「无图片」占位）
 
 ### 实测结论（2026-11-01，VMware 虚拟机 / Ubuntu 22.04）
@@ -154,6 +154,7 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 - 启动：终端出现 `Application startup complete.` 与 `Uvicorn running on http://127.0.0.1:8765`，无报错
 - 首页：`SYSTEM ONLINE` 为绿色，`YOLO SEG` 显示绿色「无异常」，左侧 8 项导航齐全
 - 单图检测：上传一张压接切片图后出轮廓叠图，Ch/Cw/αw/La/Bt 五项数值与判定卡正常显示
+- 降级场景：不配密钥时 AI 问答返回工具直出数据，顶部注明「模型的话没能通过校验：模型没有给出内容」，判定卡与数值不受影响
 - PDF 报告：历史页导出成功，中文全部正常显示，试样图片位置显示真实缩略图
 - 数据留痕：历史页可见批次记录（实测批次创建于 2026-11-01 15:09）
 
