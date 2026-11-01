@@ -636,6 +636,8 @@ async function saveToBatch() {
       inner: result.value.inner || null,
       // 图片指纹: 存进库后, 同一张图再次上传会按它复用本次编辑的轮廓
       image_hash: result.value.image_hash || '',
+      // 后端已把原图存档, 带上路径, 报告才能显示试样缩略图
+      file_path: result.value.file_path || '',
     }
     if (currentBatchId.value) {
       body.batch_id = currentBatchId.value

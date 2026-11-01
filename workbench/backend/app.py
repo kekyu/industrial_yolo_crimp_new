@@ -95,6 +95,27 @@ def _read_valid_image(file):
     return content
 
 
+def _archive_original(content, image_hash, filename):
+    """把上传的原图按指纹存到 data/images/，返回路径；已存在就直接复用。
+
+    单图页保存入库只回传文件名与图片指纹、不带文件本身，报告要显示试样
+    缩略图就得在这里落一份原图。扩展名取上传文件名（已被 _read_valid_image
+    校验过），不能取响应里的 image：那是画好轮廓的 PNG，不是原图。
+    失败不阻塞检测，只留日志。
+    """
+    if not image_hash or not content:
+        return ''
+    ext = Path(filename or '').suffix.lower() or '.jpg'
+    try:
+        path = _store().images_dir / ('%s%s' % (image_hash, ext))
+        if not path.is_file():
+            path.write_bytes(content)
+    except Exception:
+        log.exception('原图存档失败 hash=%s', image_hash)
+        return ''
+    return str(path)
+
+
 def _parse_poly(value, label):
     """表单字符串 → (N,2) 浮点数组; 空串 → None。解析失败/点数 <3 → 400。"""
     if value is None or str(value).strip() == '':
@@ -264,6 +285,9 @@ def analyze(file: UploadFile = File(...), imgsz: int = Form(640),
             raise HTTPException(500, '分析失败, 请查看后端窗口日志')
     res['image_hash'] = image_hash
     res['reused'] = reused
+    # 原图落盘并回传路径：单图保存时前端把它带回 /api/ingest，
+    # 报告"试样图片"才有缩略图可放（旧批次没有存档，仍显示占位）。
+    res['file_path'] = _archive_original(content, image_hash, file.filename)
     # 退化状态（未检出 / 几何失败）也要出判定卡：没有测量值不等于没有结论，
     # 结论是 UNKNOWN + 原因，而不是一片空白。
     info, _limits, structured = _judge_measures(
