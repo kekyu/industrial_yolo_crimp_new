@@ -72,13 +72,18 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 
 降级后的能力：检测/测量/判定/报告/回归全部可用；AI 问答提示服务未配置，视觉二诊开关置灰，报告"成因建议"段落走本地模板。不会出现白屏或崩溃。
 
-### Linux 额外一步：装中文字体（否则 PDF 报告中文变方块）
+### Linux 额外一步：确认有中文字体（否则 PDF 报告中文变方块）
 
-`report_pdf.py` 会按顺序去找系统中文字体（Windows 找微软雅黑，Linux 找文泉驿/Noto）。Linux 上如果这些字体一个都没有，就会退回 `Helvetica`，PDF 里的中文全部渲染成方块。生成报告前先装一个：
+`report_pdf.py` 会按顺序去找系统中文字体（Windows 找微软雅黑，Linux 找文泉驿 / Noto CJK / AR PL UMing）。一个都找不到时就退回 `Helvetica`，PDF 里的中文全部渲染成方块。Ubuntu 桌面版一般自带 Noto CJK，先检查：
 
 ```bash
-sudo apt install -y fonts-wqy-zenhei   # 或 fonts-wqy-microhei / fonts-noto-cjk
-fc-list :lang=zh | head -3             # 装完确认能看到中文字体
+fc-list :lang=zh | head -3
+```
+
+有输出就不用装；最小化安装、Docker 镜像等场景通常没有，再补装一个：
+
+```bash
+sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 ```
 
 装完字体要**重启后端服务**再生成报告：字体名在进程内只解析一次并缓存，之前已退回 `Helvetica` 的进程不会自己换回来；已生成的旧 PDF 也不会自动修复，需重新导出一次。
@@ -90,7 +95,7 @@ fc-list :lang=zh | head -3             # 装完确认能看到中文字体
 | Python | ≥ 3.11（3.14 实测） | `python --version` | 3.14.3 |
 | Node.js | ≥ 20 | `node --version` | 24.12.0 |
 | 浏览器 | Chrome / Edge 近期版本 | — | Edge |
-| 中文字体 | Linux 必装（Windows/macOS 自带） | `fc-list :lang=zh` | `fonts-wqy-zenhei` |
+| 中文字体 | Linux 需有（桌面版通常自带，容器里没有） | `fc-list :lang=zh` | 虚拟机自带 Noto CJK |
 
 依赖清单：后端见 `requirements.txt`（已锁定），前端见 `workbench/frontend/package-lock.json`（已提交）。
 
@@ -122,7 +127,7 @@ fc-list :lang=zh | head -3             # 装完确认能看到中文字体
 
 | 步骤 | 命令 | 实测耗时 | 备注（卡在哪） |
 |---|---|---|---|
-| 1. 装环境 | `sudo apt install -y git python3-venv build-essential fonts-wqy-zenhei`；Python 3.12 由 deadsnakes PPA 安装 | 未单独计时 | Ubuntu 22.04 自带 3.10，用不了本项目依赖，须另装 3.12；`fonts-wqy-zenhei` 是导出中文 PDF 报告的前提，不装则报告中文全为方块 |
+| 1. 装环境 | `sudo apt install -y git python3-venv build-essential`；Python 3.12 由 deadsnakes PPA 安装 | 未单独计时 | Ubuntu 22.04 自带 3.10，用不了本项目依赖，须另装 3.12；本机 `fc-list :lang=zh` 已有 Noto CJK，故未额外装字体 |
 | 2. 拉代码 | `git clone https://github.com/kekyu/industrial_yolo_crimp.git` | 62 秒 | 未使用镜像 |
 | 3. 建虚拟环境 | `python3.12 -m venv .venv` | 54 秒 | Ubuntu 默认不带 `python3-venv`，缺了会报 `ensurepip is not available` |
 | 4. 装后端依赖 | `pip install -r requirements.txt` | 720 秒 | 主要耗时：会下载 `nvidia-cublas-cu12`（227 MB）、`nvidia-cudnn-cu12`（365 MB）等 CUDA 包，而本项目推理走 ONNX Runtime CPU，用不到这些 |
@@ -157,8 +162,8 @@ fc-list :lang=zh | head -3             # 装完确认能看到中文字体
 - 解决：`cd workbench/frontend && npm install && npm run build`，再刷新页面
 
 **Q：PDF 报告里中文全是方块 / 口口口**
-- 原因：Linux 上缺少中文字体，`report_pdf.py` 找不到文泉驿/Noto，退回了只含拉丁字符的 `Helvetica`
-- 解决：`sudo apt install -y fonts-wqy-zenhei`，然后用 `fc-list :lang=zh` 确认字体已注册，重新生成一次报告（已生成的旧 PDF 不会自动修复）
+- 原因：Linux 上系统没有中文字体（或字体只有 Windows 路径），`report_pdf.py` 退回了只含拉丁字符的 `Helvetica`
+- 解决：先 `fc-list :lang=zh` 检查，为空则 `sudo apt install -y fonts-noto-cjk`（或 `fonts-wqy-zenhei`），然后重启后端、重新导出（旧 PDF 不会自动修复）
 
 **Q：PDF 报告在弹窗里空白**
 - 原因：早期版本 `FileResponse` 默认 `attachment` 会让浏览器下载而非内嵌渲染（已修复为 `inline`）

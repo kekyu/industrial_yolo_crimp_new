@@ -28,11 +28,13 @@ _FONT_CANDIDATES = [
     ("SIMHEI", r"C:\Windows\Fonts\simhei.ttf", None),
     ("SIMSUN", r"C:\Windows\Fonts\simsun.ttc", 0),
     ("DENG", r"C:\Windows\Fonts\Deng.ttf", None),
-    # Linux（Ubuntu/Debian）。文泉驿为中文专用字体，子字体索引明确；
-    # Noto Sans CJK 是 .ttc 合集，索引 2 为简体中文（SC）。
+    # Linux（Ubuntu/Debian）。文泉驿是中文专用字体；Noto CJK 与 AR PL UMing
+    # 是 .ttc 合集：Noto 索引 2 为简体（SC），UMing 索引 0 为简体（CN）。
     ("WQYZH", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
     ("WQYMH", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
     ("NOTOSC", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ("NOTOSERIF", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 2),
+    ("UMING", "/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ]
 _FONT = ""
 
