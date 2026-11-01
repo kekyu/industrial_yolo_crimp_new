@@ -72,6 +72,17 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 
 降级后的能力：检测/测量/判定/报告/回归全部可用；AI 问答提示服务未配置，视觉二诊开关置灰，报告"成因建议"段落走本地模板。不会出现白屏或崩溃。
 
+### Linux 额外一步：装中文字体（否则 PDF 报告中文变方块）
+
+`report_pdf.py` 会按顺序去找系统中文字体（Windows 找微软雅黑，Linux 找文泉驿/Noto）。Linux 上如果这些字体一个都没有，就会退回 `Helvetica`，PDF 里的中文全部渲染成方块。生成报告前先装一个：
+
+```bash
+sudo apt install -y fonts-wqy-zenhei   # 或 fonts-wqy-microhei / fonts-noto-cjk
+fc-list :lang=zh | head -3             # 装完确认能看到中文字体
+```
+
+装完字体要**重启后端服务**再生成报告：字体名在进程内只解析一次并缓存，之前已退回 `Helvetica` 的进程不会自己换回来；已生成的旧 PDF 也不会自动修复，需重新导出一次。
+
 ## 4. 环境与依赖
 
 | 软件 | 要求版本 | 检查命令 | 我实测的版本 |
@@ -79,6 +90,7 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 | Python | ≥ 3.11（3.14 实测） | `python --version` | 3.14.3 |
 | Node.js | ≥ 20 | `node --version` | 24.12.0 |
 | 浏览器 | Chrome / Edge 近期版本 | — | Edge |
+| 中文字体 | Linux 必装（Windows/macOS 自带） | `fc-list :lang=zh` | `fonts-wqy-zenhei` |
 
 依赖清单：后端见 `requirements.txt`（已锁定），前端见 `workbench/frontend/package-lock.json`（已提交）。
 
@@ -98,31 +110,37 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 
 本项目环境变量全部可选（不填自动降级），数据库首次启动自动创建，因此没有「配环境变量」「初始化数据」两个独立步骤。
 
+实测环境：VMware 虚拟机，Ubuntu 22.04，Python 3.12.16，Node 20.20.2，Git 2.34.1。命令为 Linux 版，Windows 命令见第 3 节路线 A。
+
 | 项 | 内容 |
 |---|---|
 | 测试人 | 本人 |
-| 机器 | 待实测（全新虚拟机，CPU / 内存 / 系统版本随记录同填） |
+| 机器 | VMware 虚拟机（Ubuntu 22.04，2 核 / 4 GB 内存 / 40 GB 磁盘） |
 | 是否首次 | 从未安装过本项目 |
-| 测试日期 | 待实测 |
-| 总耗时 | 待实测（须在 10 分钟内，超出请如实写并说明原因） |
+| 测试日期 | 2026-11-01 |
+| 总耗时 | 约 16 分 14 秒（第 2–5 步合计，不含启动与首次打开页面） |
 
 | 步骤 | 命令 | 实测耗时 | 备注（卡在哪） |
 |---|---|---|---|
-| 1. 装环境 | `winget install --id Git.Git -e`；`winget install --id Python.Python.3.14 -e`；`winget install --id OpenJS.NodeJS.LTS -e` | 待实测 | 装完必须重开终端，否则 PATH 未生效 |
-| 2. 拉代码 | `git clone https://github.com/kekyu/industrial_yolo_crimp.git` | 待实测 | |
-| 3. 建虚拟环境 | `cd industrial_yolo_crimp; python -m venv .venv` | 待实测 | PowerShell 默认执行策略会拦截 `activate`，改用 `.venv\Scripts\python.exe` |
-| 4. 装后端依赖 | `.venv\Scripts\python.exe -m pip install -r requirements.txt` | 待实测 | 首次联网下载，主要耗时在这里 |
-| 5. 前端安装与构建 | `cd workbench\frontend; npm install; npm run build` | 待实测 | 漏掉构建则首页白屏 |
-| 6. 启动 | `.venv\Scripts\python.exe -m uvicorn workbench.backend.app:app --port 8765` | 待实测 | 到终端打印监听地址为止 |
-| 7. 打开页面 | 浏览器访问 `http://127.0.0.1:8765` | 待实测 | 顶栏状态灯转为绿色（模型就绪） |
+| 1. 装环境 | `sudo apt install -y git python3-venv build-essential fonts-wqy-zenhei`；Python 3.12 由 deadsnakes PPA 安装 | 未单独计时 | Ubuntu 22.04 自带 3.10，用不了本项目依赖，须另装 3.12；`fonts-wqy-zenhei` 是导出中文 PDF 报告的前提，不装则报告中文全为方块 |
+| 2. 拉代码 | `git clone https://github.com/kekyu/industrial_yolo_crimp.git` | 62 秒 | 未使用镜像 |
+| 3. 建虚拟环境 | `python3.12 -m venv .venv` | 54 秒 | Ubuntu 默认不带 `python3-venv`，缺了会报 `ensurepip is not available` |
+| 4. 装后端依赖 | `pip install -r requirements.txt` | 720 秒 | 主要耗时：会下载 `nvidia-cublas-cu12`（227 MB）、`nvidia-cudnn-cu12`（365 MB）等 CUDA 包，而本项目推理走 ONNX Runtime CPU，用不到这些 |
+| 5. 前端安装与构建 | `cd workbench/frontend && npm install && npm run build` | 94 秒 + 44 秒 | 漏掉构建则首页白屏 |
+| 6. 启动 | `python -m uvicorn workbench.backend.app:app --port 8765` | 未单独计时 | 首次启动报 `Form data requires "python-multipart"`，已在 requirements.txt 补上该依赖 |
+| 7. 打开页面 | 浏览器访问 `http://127.0.0.1:8765` | 未单独计时 | 首页正常渲染 |
+
+> 时间说明：第 4 步使用清华 PyPI 镜像（`https://pypi.tuna.tsinghua.edu.cn`），未使用镜像时 CUDA 大包下载会显著更慢。
+
+> 本次总耗时超过 10 分钟，原因是 Linux 下 `pip` 拉取了约 600 MB 的 CUDA 依赖，而这些包对本项目的 CPU 推理无用。改用 CPU-only 索引（`--index-url https://download.pytorch.org/whl/cpu` 或预下载 wheel）可明显缩短，此处按首次安装的真实情况记录，未做优化。
 
 ## 7. 验收清单（跑起来该看到什么）
 
-- [ ] 服务启动，终端无报错 → 期望看到：`模型就绪` 与 `AI 数据库就绪` 日志
-- [ ] 打开首页 → 期望看到：CrimpVision 工作台，左侧导航含单图/批量/历史/数据/追溯/回归
+- [ ] 服务启动，终端无报错 → 期望看到：`INFO:     Application startup complete.` 与 `INFO:     Uvicorn running on http://127.0.0.1:8765`。模型加载成功的 `模型就绪` 日志被 uvicorn 默认日志级别屏蔽、终端不打印，以首页顶栏 `YOLO SEG` 显示绿色「无异常」为准
+- [ ] 打开首页 → 期望看到：CrimpVision 工作台，顶栏 `SYSTEM ONLINE` 为绿色，左侧导航含单图检测／批量检测／历史记录／数据面板／数据管理／质量看板／检测追溯／固定回归 8 项
 - [ ] 单图检测 → 操作：上传一张压接切片图；期望：出轮廓叠图 + Ch/Cw/αw/La/Bt 数值 + 判定卡
 - [ ] 降级场景 → 操作：不配任何密钥直接启动；期望：AI 问答给出"未配置"提示，判定照常
-- [ ] 数据留痕 → 期望：批量检测后在"历史"页看到批次记录，可一键生成 PDF 报告
+- [ ] 数据留痕 → 期望：批量检测后在"历史"页看到批次记录，可一键生成 PDF 报告；PDF 内中文正常显示（Linux 未装中文字体则会是方块，见第 3 节「Linux 额外一步」）
 
 ## 8. 排错 FAQ
 
@@ -137,6 +155,10 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 **Q：前端页面打开是 404 或空白**
 - 原因：`workbench/frontend/dist` 未构建
 - 解决：`cd workbench/frontend && npm install && npm run build`，再刷新页面
+
+**Q：PDF 报告里中文全是方块 / 口口口**
+- 原因：Linux 上缺少中文字体，`report_pdf.py` 找不到文泉驿/Noto，退回了只含拉丁字符的 `Helvetica`
+- 解决：`sudo apt install -y fonts-wqy-zenhei`，然后用 `fc-list :lang=zh` 确认字体已注册，重新生成一次报告（已生成的旧 PDF 不会自动修复）
 
 **Q：PDF 报告在弹窗里空白**
 - 原因：早期版本 `FileResponse` 默认 `attachment` 会让浏览器下载而非内嵌渲染（已修复为 `inline`）

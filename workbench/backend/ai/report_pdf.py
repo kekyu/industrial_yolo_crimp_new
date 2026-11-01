@@ -21,12 +21,18 @@ from xml.sax.saxutils import escape
 from workbench.backend.ai import metrics
 from workbench.backend.ai import narrative
 
-# 中文字体：优先微软雅黑，其次黑体、宋体；都没有就退回 Helvetica（仅英文可读）。
+# 中文字体：优先微软雅黑，其次黑体、宋体；Linux 用文泉驿/Noto；
+# 都没有就退回 Helvetica（仅英文可读，中文会变方块）。
 _FONT_CANDIDATES = [
     ("MSYH", r"C:\Windows\Fonts\msyh.ttc", 0),
     ("SIMHEI", r"C:\Windows\Fonts\simhei.ttf", None),
     ("SIMSUN", r"C:\Windows\Fonts\simsun.ttc", 0),
     ("DENG", r"C:\Windows\Fonts\Deng.ttf", None),
+    # Linux（Ubuntu/Debian）。文泉驿为中文专用字体，子字体索引明确；
+    # Noto Sans CJK 是 .ttc 合集，索引 2 为简体中文（SC）。
+    ("WQYZH", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+    ("WQYMH", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    ("NOTOSC", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
 ]
 _FONT = ""
 
