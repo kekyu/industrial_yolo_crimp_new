@@ -1,6 +1,7 @@
 # CrimpVision 工作台后端依赖（Windows / Python 3.14 实测锁定）
 # 安装：pip install -r requirements.txt
 fastapi==0.141.1
+python-multipart==0.0.20
 uvicorn==0.54.0
 numpy==2.5.3
 opencv-python==5.0.0.93

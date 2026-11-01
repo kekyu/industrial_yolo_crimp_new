@@ -94,7 +94,27 @@ cd workbench\frontend && npm install && npm run build && cd ..\..
 
 ## 6. 复现实测记录
 
-干净机器（未装过本项目）的 10 分钟实测记录在提交包 `03_复现指南/10分钟实测记录.md`，与本节命令一一对应。
+干净机器（未装过本项目）的完整记录在提交包 `03_复现指南/10分钟实测记录.md`，与本节命令一一对应。
+
+本项目环境变量全部可选（不填自动降级），数据库首次启动自动创建，因此没有「配环境变量」「初始化数据」两个独立步骤。
+
+| 项 | 内容 |
+|---|---|
+| 测试人 | 本人 |
+| 机器 | 待实测（全新虚拟机，CPU / 内存 / 系统版本随记录同填） |
+| 是否首次 | 从未安装过本项目 |
+| 测试日期 | 待实测 |
+| 总耗时 | 待实测（须在 10 分钟内，超出请如实写并说明原因） |
+
+| 步骤 | 命令 | 实测耗时 | 备注（卡在哪） |
+|---|---|---|---|
+| 1. 装环境 | `winget install --id Git.Git -e`；`winget install --id Python.Python.3.14 -e`；`winget install --id OpenJS.NodeJS.LTS -e` | 待实测 | 装完必须重开终端，否则 PATH 未生效 |
+| 2. 拉代码 | `git clone https://github.com/kekyu/industrial_yolo_crimp.git` | 待实测 | |
+| 3. 建虚拟环境 | `cd industrial_yolo_crimp; python -m venv .venv` | 待实测 | PowerShell 默认执行策略会拦截 `activate`，改用 `.venv\Scripts\python.exe` |
+| 4. 装后端依赖 | `.venv\Scripts\python.exe -m pip install -r requirements.txt` | 待实测 | 首次联网下载，主要耗时在这里 |
+| 5. 前端安装与构建 | `cd workbench\frontend; npm install; npm run build` | 待实测 | 漏掉构建则首页白屏 |
+| 6. 启动 | `.venv\Scripts\python.exe -m uvicorn workbench.backend.app:app --port 8765` | 待实测 | 到终端打印监听地址为止 |
+| 7. 打开页面 | 浏览器访问 `http://127.0.0.1:8765` | 待实测 | 顶栏状态灯转为绿色（模型就绪） |
 
 ## 7. 验收清单（跑起来该看到什么）
 
