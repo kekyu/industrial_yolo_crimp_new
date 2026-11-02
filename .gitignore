@@ -19,3 +19,15 @@ workbench/frontend/dist/
 # AI 模块本地密钥与数据（不进仓库）
 workbench/backend/ai/local.env
 workbench/data/
+
+# 产线数据图（含真实料号，只留本地，绝不入库）
+pred_download/new/pred_vis/
+val核对图/
+measure_output/measure_vis/
+new_images/
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.webp
