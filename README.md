@@ -188,7 +188,7 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 |---|---|
 | 使用的工具 | Trae（Claude / Kimi 模型）、DeepSeek、Qwen |
 | 怎么用的 | 任务由人拆解，AI 生成初版代码，人审查后逐处修改；判定逻辑（限值应用、漂移口径）一律由规则引擎直出，AI 只做解释 |
-| 对话记录 | 原始记录存 `docs/ai_logs/`；整理后的快照见提交包 `02_AI对话快照/` |
+| 对话记录 | 整理后的快照见提交包 `02_AI对话快照/`（6 个案例，均已按模板脱敏归档） |
 | 人工把关 | 报告正文所有数字经 Locked book 逐位校验；AI 输出不得回写 Pass/Fail 字段；105 项 pytest 全绿才合并 |
 
 ## 10. 目录结构

@@ -513,6 +513,11 @@ function undo() {
 }
 
 function onKeydown(e) {
+  // 复核对话框开着时, ← / → 快速翻页(跳过输入框)
+  if (reviewOpen.value && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); reviewPrev(); return }
+    if (e.key === 'ArrowRight') { e.preventDefault(); reviewNext(); return }
+  }
   if (!editing.value) return
   if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'z') {
     e.preventDefault()
@@ -527,6 +532,67 @@ const batch = ref(null)        // {batch_id, total, done, finished, current, out
 const batchBusy = ref(false)
 const batchError = ref('')
 let batchTimer = null
+// 主画布翻页（批量检测完成后, 直接在主区 ◀ ▶ 切换每张结果图, 不用进对话框）
+const mainBatchIdx = ref(-1)
+
+const batchShowMainNav = computed(() =>
+  batch.value?.finished &&
+  Array.isArray(batch.value?.samples) &&
+  batch.value.samples.length > 1
+)
+const batchMainProgress = computed(() => {
+  const n = batch.value?.samples?.length || 0
+  if (mainBatchIdx.value < 0 || !n) return ''
+  return `${mainBatchIdx.value + 1} / ${n}`
+})
+const batchCurrentSampleName = computed(() => {
+  if (!batch.value?.samples?.length) return ''
+  return batch.value.samples[mainBatchIdx.value]?.sample || ''
+})
+
+// 主画布翻页: 直接从后端拉带指标线结果图灌进主区
+async function batchMainGo(idx) {
+  const samples = batch.value?.samples || []
+  if (idx < 0 || idx >= samples.length) return
+  mainBatchIdx.value = idx
+  const name = samples[idx].sample
+  const dbId = batch.value?.db_batch_id
+  const memId = batch.value?.batch_id
+  let url
+  if (dbId) {
+    url = '/api/batches/' + dbId + '/sample/' + encodeURIComponent(name)
+  } else if (memId) {
+    url = '/api/batch/' + memId + '/sample/' + encodeURIComponent(name)
+  } else return
+  try {
+    const res = await fetch(url)
+    if (!res.ok) return
+    const data = await res.json()
+    let blob = null, ext = 'jpg'
+    if (data.image && data.image.startsWith('data:image/')) {
+      blob = await (await fetch(data.image)).blob()
+      ext = (data.image.split('data:image/')[1] || 'jpeg').split(';')[0]
+      origFile.value = new File([blob], data.sample + '.' + (ext === 'jpeg' ? 'jpg' : ext))
+    }
+    result.value = {
+      sample: data.sample, image: data.image || result.value?.image,
+      measures: data.measures || [], status: data.status,
+      time_cost: { detect_s: 0, measure_s: 0 }, error: null,
+      outer: data.outer, inner: data.inner,
+      calibration: data.calibration || null,
+      structured_judgment: data.structured_judgment || null,
+      evidence: data.evidence || [],
+    }
+    editOuter.value = data.outer ? JSON.parse(JSON.stringify(data.outer)) : null
+    editInner.value = data.inner ? JSON.parse(JSON.stringify(data.inner)) : null
+    editing.value = false; lastGood.value = null
+  } catch (e) { /* 翻页静默失败, 用户点下一张再试 */ }
+}
+function batchMainPrev() { if (mainBatchIdx.value > 0) batchMainGo(mainBatchIdx.value - 1) }
+function batchMainNext() {
+  const n = batch.value?.samples?.length || 0
+  if (mainBatchIdx.value < n - 1) batchMainGo(mainBatchIdx.value + 1)
+}
 
 // ---- 端子型号 / 规格书 Rule Card（按型号选限值判定）----
 const ruleCards = ref([])          // [{article, card_path, limits_ready}]
@@ -540,6 +606,53 @@ const reviewLoading = ref(false)
 const reviewBatchId = ref('')            // 当前复核的 batch_id(内存态用)
 const reviewDbBatchId = ref(null)       // 对应的 DB 批次 id, 改完写回用
 const reviewMode = ref('memory')        // 'memory'=刚跑完的批量; 'db'=从 db 加载的历史批次
+const reviewIndex = ref(-1)             // 当前选中的样本索引(-1=未选)
+
+// 只对可编辑(有 outer)的样本编号, 翻页自动跳过不可编辑的
+const reviewEditableIdxes = computed(() =>
+  reviewList.value
+    .map((s, i) => s.outer ? i : -1)
+    .filter(i => i >= 0))
+const reviewCurrentEditablePos = computed(() => {
+  const curName = reviewList.value[reviewIndex.value]?.sample
+  return reviewEditableIdxes.value.findIndex(
+    i => reviewList.value[i].sample === curName)
+})
+const reviewProgressText = computed(() => {
+  const total = reviewEditableIdxes.value.length
+  if (reviewIndex.value < 0) return `— / ${total}`
+  const curPos = reviewCurrentEditablePos.value + 1
+  return `${curPos} / ${total}`
+})
+
+// 跳到指定索引(如果那个样本不可编辑, 自动找下一个可编辑的)
+function reviewGoTo(idx) {
+  const n = reviewList.value.length
+  if (!n) return
+  let realIdx = idx
+  if (!reviewList.value[realIdx]?.outer) {
+    // 优先往右找, 找不到再往左
+    let next = reviewEditableIdxes.value.find(i => i > realIdx)
+    if (next === undefined) next = reviewEditableIdxes.value.find(i => i < realIdx)
+    if (next === undefined) { reviewIndex.value = -1; return }
+    realIdx = next
+  }
+  reviewIndex.value = realIdx
+  const name = reviewList.value[realIdx]?.sample
+  if (name) pickReviewSample(name)
+}
+function reviewPrev() {
+  if (reviewEditableIdxes.value.length < 2) return
+  let pos = reviewCurrentEditablePos.value
+  pos = pos <= 0 ? reviewEditableIdxes.value.length - 1 : pos - 1
+  reviewGoTo(reviewEditableIdxes.value[pos])
+}
+function reviewNext() {
+  if (reviewEditableIdxes.value.length < 2) return
+  let pos = reviewCurrentEditablePos.value
+  pos = pos >= reviewEditableIdxes.value.length - 1 ? 0 : pos + 1
+  reviewGoTo(reviewEditableIdxes.value[pos])
+}
 
 // localStorage 存最近一次 batch_id, 刷新页面后用它恢复 batch.value
 // (前提: 后端 cmd 窗口没关, _BATCHES 字典还活着; 否则后端返 404 自动清掉)
@@ -855,6 +968,11 @@ async function pollBatch() {
       batchTimer = null
       batchBusy.value = false
       ElMessage.success('批量检测完成 ' + batch.value.done + '/' + batch.value.total + ' 张')
+      // 自动把第一张灌进主画布, 方便直接 ◀ ▶ 翻页
+      if (batch.value.samples?.length) {
+        mainBatchIdx.value = -1
+        batchMainGo(0)
+      }
     }
   } catch (e) {
     // 瞬时网络抖动忽略, 下个轮询周期再试
@@ -871,7 +989,14 @@ function openBatchReview() {
   reviewBatchId.value = batch.value.batch_id
   reviewDbBatchId.value = batch.value.db_batch_id || null
   reviewList.value = batch.value.samples || []
+  reviewIndex.value = -1
   reviewOpen.value = true
+  // 只高亮第一项, 不自动触发 pickReviewSample
+  // (之前用 setTimeout 自动加载第一张会和用户手动点击并发冲突,
+  //  造成一闪而过永远选第一张的 bug)
+  if (reviewEditableIdxes.value.length) {
+    reviewIndex.value = reviewEditableIdxes.value[0]
+  }
 }
 
 // 从 AI 抽屉的批次管理列表打开历史批次复核: 走 db 接口加载样本列表,
@@ -881,6 +1006,7 @@ async function openDbBatchReview(id, name) {
   reviewBatchId.value = ''
   reviewDbBatchId.value = id
   reviewList.value = []
+  reviewIndex.value = -1
   reviewLoading.value = true
   reviewOpen.value = true
   try {
@@ -892,6 +1018,10 @@ async function openDbBatchReview(id, name) {
     const data = await res.json()
     reviewList.value = data.samples || []
     if (!reviewList.value.length) ElMessage.info('该批次没有样本')
+    // 列表加载完只高亮第一项, 不自动触发 pick
+    if (reviewEditableIdxes.value.length) {
+      reviewIndex.value = reviewEditableIdxes.value[0]
+    }
   } catch (e) {
     ElMessage.error(e.message || '加载历史批次失败')
   } finally {
@@ -916,15 +1046,27 @@ async function pickReviewSample(name) {
     }
     const data = await res.json()
     // 把原图 data URI 转成 File, remeasure 接口需要 UploadFile
-    const blob = await (await fetch(data.image)).blob()
-    const ext = (data.image.split('data:image/')[1] || 'jpeg').split(';')[0]
-    origFile.value = new File([blob], data.sample + '.' + (ext === 'jpeg' ? 'jpg' : ext))
-    // 灌进 result.value, 复用主区已有的轮廓编辑器
+    // (后端没找到结果图/原图时 data.image 会是空串, 下面按空图处理, 不拿空串去 fetch)
+    let blob = null
+    let ext = 'jpg'
+    if (data.image && data.image.startsWith('data:image/')) {
+      blob = await (await fetch(data.image)).blob()
+      ext = (data.image.split('data:image/')[1] || 'jpeg').split(';')[0]
+      origFile.value = new File([blob], data.sample + '.' + (ext === 'jpeg' ? 'jpg' : ext))
+    } else {
+      origFile.value = null
+    }
+    // 灌进 result.value, 复用主区已有的轮廓编辑器。
+    // 后端已返回带指标线的结果图 + 判定卡(含偏移倾向), 所以点进来就能看到线和结论,
+    // 不必先点"编辑轮廓"再触发重测。
     result.value = {
       sample: data.sample, image: data.image,
       measures: data.measures || [], status: data.status,
       time_cost: { detect_s: 0, measure_s: 0 }, error: null,
       outer: data.outer, inner: data.inner,
+      calibration: data.calibration || null,
+      structured_judgment: data.structured_judgment || null,
+      evidence: data.evidence || [],
     }
     editOuter.value = data.outer ? JSON.parse(JSON.stringify(data.outer)) : null
     editInner.value = data.inner ? JSON.parse(JSON.stringify(data.inner)) : null
@@ -934,8 +1076,11 @@ async function pickReviewSample(name) {
     currentBatchId.value = reviewDbBatchId.value
     batchNameInput.value = ''
     errorMsg.value = ''
+    // 同步当前索引, 高亮列表项
+    const idx = reviewList.value.findIndex(s => s.sample === data.sample)
+    if (idx >= 0) reviewIndex.value = idx
     reviewOpen.value = false
-    ElMessage.success('已调出 ' + data.sample + ', 点"编辑轮廓"修改后保存到批次')
+    ElMessage.success('已调出 ' + data.sample + ', 指标线与判定结果已显示; 需要改轮廓点"编辑轮廓"')
   } catch (e) {
     ElMessage.error(e.message || '调出样本失败')
   } finally {
@@ -1047,7 +1192,31 @@ function reviewTagType(status) {
             </div>
           </div>
           <template v-else>
-            <el-image v-if="result" :src="result.image" fit="contain" class="result-img" />
+            <div v-if="result" class="result-wrap"
+                 :class="{ 'result-nav': batchShowMainNav }">
+              <!-- 主画布翻页 ◀ (批量完成时显) -->
+              <el-button v-if="batchShowMainNav"
+                         class="nav-btn nav-prev" circle size="large"
+                         :disabled="mainBatchIdx <= 0"
+                         @click="batchMainPrev">
+                ◀
+              </el-button>
+              <el-image :src="result.image" fit="contain" class="result-img" />
+              <!-- 主画布翻页 ▶ -->
+              <el-button v-if="batchShowMainNav"
+                         class="nav-btn nav-next" circle size="large"
+                         :disabled="mainBatchIdx >= (batch.samples?.length||1) - 1"
+                         @click="batchMainNext">
+                ▶
+              </el-button>
+              <!-- 进度小徽章 -->
+              <div v-if="batchShowMainNav" class="nav-progress">
+                {{ batchMainProgress }}
+              </div>
+              <div v-if="batchShowMainNav && batchCurrentSampleName" class="nav-sample">
+                {{ batchCurrentSampleName }}
+              </div>
+            </div>
             <!-- 空态: 整块虚线拖拽区(可点击选图, 可拖图), 替代原来单薄的小 empty -->
             <el-upload v-else drag class="empty-drop" :auto-upload="false"
                        :show-file-list="false" accept=".jpg,.jpeg,.png,.bmp"
@@ -1573,26 +1742,38 @@ function reviewTagType(status) {
     </el-dialog>
 
     <!-- 逐张复核: 列出本批所有图, 点某张调出原图+轮廓到主区编辑 -->
-    <el-dialog v-model="reviewOpen" title="逐张复核 — 点某张调出编辑" width="60%" top="8vh">
+    <el-dialog v-model="reviewOpen" title="逐张复核 — 点某张调出编辑 / 或用 ← → 翻页" width="60%" top="8vh">
       <template #footer>
-        <el-button @click="reviewOpen = false">关闭</el-button>
+        <div class="review-footer">
+          <el-button :disabled="reviewEditableIdxes.length<2 || reviewLoading" @click="reviewPrev">
+            ◀ 上一张
+          </el-button>
+          <span class="review-progress">{{ reviewProgressText }}</span>
+          <el-button :disabled="reviewEditableIdxes.length<2 || reviewLoading" @click="reviewNext">
+            下一张 ▶
+          </el-button>
+          <span class="review-keyhint" v-if="reviewEditableIdxes.length>=2">（键盘 ← → 也可翻）</span>
+          <span style="flex:1"></span>
+          <el-button @click="reviewOpen = false">关闭</el-button>
+        </div>
       </template>
       <div v-if="reviewLoading" class="empty-hint">加载中…</div>
       <div v-else-if="!reviewList.length" class="empty-hint">
         本批没有可复核的样本
       </div>
       <ul v-else class="review-list">
-        <li v-for="s in reviewList" :key="s.sample"
-            :class="['review-item', { 'review-item-disabled': !s.outer }]"
+        <li v-for="(s, i) in reviewList" :key="s.sample"
+            :class="['review-item',
+                     { 'review-item-disabled': !s.outer },
+                     { 'review-item-active': i === reviewIndex }]"
             @click="s.outer && pickReviewSample(s.sample)">
           <span class="review-name" :title="s.sample">{{ s.sample }}</span>
           <el-tag size="small" :type="reviewTagType(s.status)">{{ s.status }}</el-tag>
-          <span v-if="!s.outer" class="review-hint">无轮廓,不可编辑(改代码前入的旧批次没存图)</span>
+          <span v-if="!s.outer" class="review-hint">无轮廓,不可编辑</span>
         </li>
       </ul>
       <p class="ai-hint">
-        点某张调出原图+轮廓 → 拖动顶点改轮廓(改完会自动重测) → 点"完成编辑"
-        会自动把新轮廓+数值写回这个批次, 不用再手动点保存。
+        选某张 → 主区直接显示带指标线的结果图和判定卡; 需要改轮廓点"编辑轮廓" → 完成编辑后自动写回。
       </p>
     </el-dialog>
 
@@ -1867,11 +2048,23 @@ function reviewTagType(status) {
 .review-item {
   display: flex; align-items: center; gap: 12px;
   padding: 10px 8px; border-bottom: 1px solid #eef1f5;
-  cursor: pointer;
+  cursor: pointer; border-radius: 4px;
 }
 .review-item:hover { background: #f2f6fc; }
-.review-item-disabled { cursor: not-allowed; opacity: 0.5; }
+.review-item-disabled { cursor: not-allowed; opacity: 0.45; }
 .review-item-disabled:hover { background: transparent; }
+.review-item-active {
+  background: #e6f1ff !important;
+  border-left: 3px solid #409eff;
+  padding-left: 5px;
+}
+.review-footer {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+}
+.review-progress {
+  font-size: 13px; color: #303133; font-weight: 500; min-width: 56px; text-align: center;
+}
+.review-keyhint { font-size: 12px; color: #8b93a7; }
 .review-name {
   color: #303133; font-size: 13px; flex: 1; min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -1882,5 +2075,48 @@ function reviewTagType(status) {
 .report-pdf {
   width: 100%; height: 72vh; border: 1px solid #d9e0ea; border-radius: 6px;
   background: #fff;
+}
+
+/* ---- 主画布批量翻页（批量检测完成后 ◀ ▶ 切换每张结果图） ---- */
+.result-wrap { position: relative; width: 100%; height: 100%; }
+.nav-btn {
+  position: absolute; top: 50%;
+  transform: translateY(-50%);
+  z-index: 20;
+  background: rgba(255,255,255,0.85) !important;
+  backdrop-filter: blur(4px);
+  box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+  border: 1px solid rgba(255,255,255,0.6) !important;
+  color: #12294d !important;
+  font-size: 20px;
+}
+.nav-btn:hover:not(:disabled) {
+  background: #fff !important;
+  color: #1d63e0 !important;
+  transform: translateY(-50%) scale(1.08);
+  transition: all 0.15s;
+}
+.nav-btn:disabled {
+  background: rgba(255,255,255,0.4) !important;
+  color: #aaa !important;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.nav-prev { left: 12px; }
+.nav-next { right: 12px; }
+.nav-progress {
+  position: absolute; bottom: 12px; right: 12px;
+  background: rgba(0,0,0,0.55); color: #fff;
+  padding: 4px 12px; border-radius: 12px;
+  font-size: 13px; font-weight: 500;
+  z-index: 15; letter-spacing: 0.5px;
+}
+.nav-sample {
+  position: absolute; bottom: 12px; left: 12px;
+  background: rgba(0,0,0,0.55); color: #fff;
+  padding: 4px 12px; border-radius: 12px;
+  font-size: 12px; max-width: 60%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  z-index: 15;
 }
 </style>

@@ -143,6 +143,13 @@ def _limits_for_article(article):
         return None
 
 
+def _base_mm_for_article(article):
+    """该型号卡片上的基材厚度标称值(mm)；没有就返回 None(engine 走默认 0.20mm)。
+    复核重画指标线时用它, 保证 BT 标定锚点和当初检测一致。"""
+    limits = _limits_for_article(article)
+    return (limits or {}).get('base_thickness_mm')
+
+
 def _judge_measures(measures, article, status='ok', model_ready=True,
                     limits=_AUTO):
     """服务端按型号限值给引擎 measures 行补 pass/limit/kind/dev/rule 判定字段。
@@ -797,11 +804,50 @@ def batch_sample_detail(batch_id: str, sample_name: str):
         if target is None:
             raise HTTPException(404, f'批次内找不到样本: {sample_name}')
         target = dict(target)     # 拷一份出锁, 避免读文件时仍持锁
+        article = (b.get('article') or '')
+    # 指标线：原图 + 本次检出的轮廓纯几何重画一遍, 复核页直接看到线和数值,
+    # 不用先点"编辑轮廓"。
+    image_uri = ''
+    measures = target.get('measures') or []
+    outer, inner = target.get('outer'), target.get('inner')
+    file_path = target.get('file_path') or ''
+    try:
+        if file_path and Path(file_path).exists() and outer:
+            redrawn = engine.remeasure(
+                np.asarray(outer, dtype=float),
+                np.asarray(inner, dtype=float) if inner else None,
+                Path(file_path).read_bytes(), target['sample'] + Path(file_path).suffix,
+                base_thickness_mm=_base_mm_for_article(article))
+            image_uri = redrawn.get('image') or ''
+            measures = [{
+                'name': m['name'], 'value': m['value'], 'unit': m.get('unit', ''),
+                'pass': m.get('pass', 'unknown'),
+            } for m in redrawn.get('measures', [])] or measures
+        elif file_path and Path(file_path).exists():
+            image_uri = _image_data_uri(file_path)
+    except Exception:
+        log.exception('复核结果图重建失败(内存批次) sample=%s', sample_name)
+        if file_path and Path(file_path).exists():
+            image_uri = _image_data_uri(file_path)
+    stub = None
+    structured = None
+    try:
+        _info, _lim, structured = _judge_measures(measures, article,
+                                                  status=target.get('status') or '')
+        stub = {'measures': measures, 'structured_judgment': structured,
+                'status': target.get('status') or ''}
+        _attach_evidence(stub, article=article, batch_id=target.get('db_batch_id'))
+        structured = stub.get('structured_judgment')
+    except Exception:
+        log.exception('复核判定卡重建失败(内存批次) sample=%s', sample_name)
     return {
         'sample': target['sample'],
-        'image': _image_data_uri(target['file_path']),
-        'outer': target['outer'], 'inner': target['inner'],
-        'measures': target['measures'], 'status': target['status'],
+        'image': image_uri,
+        'outer': outer, 'inner': inner,
+        'measures': measures, 'status': target['status'],
+        'structured_judgment': structured,
+        'evidence': (stub or {}).get('evidence'),
+        'article': article,
     }
 
 
@@ -901,8 +947,9 @@ def db_batch_samples(batch_id: int):
 
 @app.get('/api/batches/{batch_id}/sample/{sample_name}')
 def db_batch_sample_detail(batch_id: int, sample_name: str):
-    """持久态复核: 返回某张图的原图 data URI + db 里存的 outer/inner + measures。
-    db 指标名(CH/CWM/...)反查回工作台名(Ch/Cw/...), 让前端 NAME_TEXT/导出 CSV 对得上。
+    """持久态复核: 返回该图的**带指标线结果图** + db 里存的 outer/inner + measures
+    + 判定卡(含偏移倾向)。前端点"逐张复核"任一张就能直接看到线、判定和趋势,
+    不用先点"编辑轮廓"再触发重测。
     """
     db = _store()
     sample = db.find_sample(batch_id, sample_name)
@@ -913,11 +960,66 @@ def db_batch_sample_detail(batch_id: int, sample_name: str):
         'value': m['value'], 'unit': m.get('unit', ''),
         'pass': m.get('pass', 'unknown'),
     } for m in sample.get('metrics', [])]
+    status = sample.get('status', '')
+    outer, inner = sample.get('outer'), sample.get('inner')
+    batch = db.get_batch(batch_id) or {}
+    article = batch.get('article', '') or ''
+    # 指标线：库里存了结果图就直接用；只存了原图时, 用原图 + 存库轮廓纯几何重画一遍,
+    # 保证复核页看到的线和数值跟当初检测同源(不是另一套)。
+    image_uri = ''
+    overlay = sample.get('overlay_path') or ''
+    image_path = sample.get('image_path') or ''
+    try:
+        if overlay and Path(overlay).exists():
+            image_uri = _image_data_uri(overlay)
+        elif image_path and Path(image_path).exists() and outer:
+            raw = Path(image_path).read_bytes()
+            base_mm = _base_mm_for_article(article)
+            redrawn = engine.remeasure(
+                np.asarray(outer, dtype=float),
+                np.asarray(inner, dtype=float) if inner else None,
+                raw, sample['name'] + Path(image_path).suffix,
+                base_thickness_mm=base_mm)
+            image_uri = redrawn.get('image') or ''
+            measures = [{
+                'name': m['name'], 'value': m['value'], 'unit': m.get('unit', ''),
+                'pass': m.get('pass', 'unknown'),
+            } for m in redrawn.get('measures', [])] or measures
+            sample['calibration'] = redrawn.get('calibration')
+        elif image_path and Path(image_path).exists():
+            image_uri = _image_data_uri(image_path)
+    except Exception:
+        log.exception('复核结果图重建失败 batch=%s sample=%s', batch_id, sample_name)
+        if image_path and Path(image_path).exists():
+            image_uri = _image_data_uri(image_path)
+    # 兜底：库里没存图路径时, 按批次输出目录找同名结果图(结果图优先, 其次 originals/ 原图)
+    if not image_uri and batch.get('results_dir'):
+        out_dir = Path(batch['results_dir'])
+        for cand in [out_dir / (sample['name'] + ext) for ext in ('.png', '.jpg', '.jpeg')] + \
+                    [out_dir / 'originals' / (sample['name'] + ext) for ext in ('.png', '.jpg', '.jpeg')]:
+            if cand.exists():
+                image_uri = _image_data_uri(str(cand))
+                break
+    # 判定卡 + 证据 + 偏移倾向（按本批次历史序列算, 与批量检测口径一致）
+    stub = None
+    try:
+        _info, _lim, structured = _judge_measures(measures, article, status=status)
+        stub = {'measures': measures, 'structured_judgment': structured,
+                'status': status}
+        _attach_evidence(stub, article=article, batch_id=batch_id)
+        structured = stub.get('structured_judgment')
+    except Exception:
+        log.exception('复核判定卡重建失败 batch=%s sample=%s', batch_id, sample_name)
+        structured = None
     return {
-        'sample': sample['name'], 'image': _image_data_uri(sample['image_path']),
-        'outer': sample.get('outer'), 'inner': sample.get('inner'),
-        'measures': measures, 'status': sample.get('status', ''),
-        'file_path': sample.get('image_path', ''),
+        'sample': sample['name'], 'image': image_uri,
+        'outer': outer, 'inner': inner,
+        'measures': measures, 'status': status,
+        'file_path': image_path,
+        'structured_judgment': structured,
+        'evidence': (stub or {}).get('evidence'),
+        'calibration': sample.get('calibration'),
+        'article': article,
     }
 
 
@@ -1086,7 +1188,7 @@ def list_detection_records(limit: int = 50):
 
 @app.get('/api/detection-records/{record_id}')
 def detection_record_detail(record_id: int):
-    """单条确认记录详情：全量测量行 + 当时的 AI 意见（供历史面板回看）。"""
+    """单条确认记录详情：全量测量行 + 当时的 AI 意见 + 判定卡（供历史面板回看）。"""
     rec = _store().get_detection_record(record_id)
     if rec is None:
         raise HTTPException(404, '记录不存在')
@@ -1094,6 +1196,16 @@ def detection_record_detail(record_id: int):
         rec['measures'] = json.loads(rec.pop('measures_json') or '[]')
     except (ValueError, TypeError):
         rec['measures'] = []
+    # 判定卡：DB 里存的 measures_json 可能只是引擎原始输出（没含判定字段），
+    # 回看时重新按当前型号限值判一遍，让历史面板也能看到 verdict/limit 字段。
+    try:
+        _info, _lim, structured = _judge_measures(
+            rec['measures'], rec.get('article') or '',
+            status=rec.get('algorithm_result') or 'ok')
+        rec['structured_judgment'] = structured
+    except Exception:
+        log.exception('历史记录判定卡重建失败 record=%s', record_id)
+        rec['structured_judgment'] = None
     try:
         rec['ai_opinion_obj'] = json.loads(rec.get('ai_opinion') or 'null')
     except (ValueError, TypeError):
