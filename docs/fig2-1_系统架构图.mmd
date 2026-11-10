@@ -1,0 +1,85 @@
+%% 图 2-1  CrimpVision 系统总体架构:多入口输入 → 检测与测量 → 规则判定(规格限值 + 批次漂移)→ AI 解释与二诊 → 人工确认 → 数据追溯;六层解耦、人工确认闭环回流(结构自绘,AI 辅助排版)
+%% 图例:实线 = 主线数据流;虚线 = 回流 / 留痕 / 校验
+%% AI 生成与手写边界:
+%%   蓝框 = AI 生成初版代码、人工审查逐处修改;运行时为确定性几何/规则计算,不调 LLM
+%%   橙框 = 运行时调用 LLM(DeepSeek/Qwen),只做解释与二诊、不写判定结论;断网自动降级
+%%   绿框 = 人工操作与数据落库
+flowchart TB
+    subgraph IN["① 输入层 · 多入口"]
+        A1["单图上传<br/>显微切片"]
+        A2["批量检测<br/>文件夹跑批"]
+        A3["远程预测同步<br/>watch_pred 30 秒轮询"]
+        A4["规格书建档<br/>OCR + VLM 抽取限值 JSON"]
+    end
+
+    subgraph DM["② 检测与测量层 · 本地确定性引擎(ONNX CPU,运行时无 LLM)"]
+        B1["YOLO11-seg 检测<br/>外轮廓 + 铜股线内轮廓"]
+        B2["几何测量<br/>Ch / Cw / αw / La / Bt"]
+        B3["轮廓编辑重测<br/>拖点 · 插删点 · 撤销"]
+    end
+
+    subgraph JD["③ 判定层 · 规则引擎直出(LLM 不改判)"]
+        C1["规格限值比对<br/>按型号 limits JSON"]
+        C2["判定卡<br/>verdict / risk / 冲突 / 限制"]
+        C3["证据卡 E1–E5<br/>当前 · 历史 · 规格书 · 模型 · 条款"]
+        C4["批次漂移判定<br/>E2 同批次序列 → drifting / stable"]
+    end
+
+    subgraph AI["④ AI 解释层 · 运行时 LLM,可选,无密钥自动降级"]
+        D1["质检 Copilot<br/>8 个数据工具问答"]
+        D2["VLM 视觉二诊<br/>只提建议不改判"]
+        D3["报告润色<br/>数字逐位校验"]
+    end
+
+    subgraph HM["⑤ 人工确认层"]
+        E1["复核 / 编辑轮廓"]
+        E2["确认入库<br/>SQLite detection_records"]
+    end
+
+    subgraph TR["⑥ 追溯与输出层"]
+        F1["检测留痕 traces"]
+        F2["批次诊断报告<br/>Markdown / PDF"]
+        F3["回归测试台<br/>10 例固定回归 + 结论词护栏"]
+    end
+
+    A1 --> B1
+    A2 --> B1
+    A3 --> B1
+    A4 --> C1
+
+    B1 --> B2
+    B2 <--> B3
+    B2 --> C1
+    C1 --> C2
+
+    B2 --> C3
+    C1 --> C3
+    C3 --> C4
+    C4 -->|"trend 写入判定卡"| C2
+
+    C2 --> D1
+    C2 --> D2
+    C3 --> D1
+
+    C2 --> E1
+    D1 -.->|"问答结果供复核参考"| E1
+    D2 -.->|"二诊建议供复核参考"| E1
+    E1 --> E2
+
+    E2 -.->|"E2 历史回流(闭环)"| C4
+    E2 --> F2
+    D3 -.->|"润色(可降级)"| F2
+    B2 -.->|"每次检测留痕"| F1
+    E2 -.-> F1
+    F3 -.->|"固定用例校验结论"| C2
+
+    classDef engine fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a
+    classDef ai fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef human fill:#d1fae5,stroke:#059669,color:#064e3b
+    classDef io fill:#f3f4f6,stroke:#6b7280,color:#111827
+
+    class A1,A2,A3,A4 io
+    class B1,B2,B3,C1,C2,C3,C4,F3 engine
+    class D1,D2,D3 ai
+    class E1,E2,F2 human
+    class F1 io

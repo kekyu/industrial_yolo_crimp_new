@@ -32,3 +32,21 @@ new_images/
 *.bmp
 *.gif
 *.webp
+
+# 本地调试脚本与临时产物（只留本地，不入库）
+.trae/
+IndustrialYOLO_纯代码.zip
+$null*
+_pytest_out.txt
+_ab_measure_compare.py
+_aw_debug_draw.py
+_perf_bench.py
+_perf_chart.py
+_ssh_run.py
+_staircase_measure_impact.py
+_test_fig.py
+eval_display/
+eval_miou_display.py
+regression_runs/
+traces/
+pred_download/val/
