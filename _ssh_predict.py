@@ -34,8 +34,11 @@ AUTO_DETECT = True
 PROBE_TIMEOUT = 3     # 探测 AutoDL 的超时(秒), 关机的机器 3 秒内必失败, 不用等 15 秒
 # =========================================
 
-HOST, PORT, USER, PWD = 'connect.westc.seetacloud.com', 54372, 'root', 'FUK5ffk80ft2'
-# AutoDL 控制台"实例开机"后如果 ssh 命令变了, 就把上面一行换成控制台最新的
+# 连接信息从环境变量读取, 不要写进仓库
+HOST = os.environ.get('AUTODL_HOST', '')
+PORT = int(os.environ.get('AUTODL_PORT', '0') or 0)
+USER = os.environ.get('AUTODL_USER', 'root')
+PWD = os.environ.get('AUTODL_PWD', '')
 
 MODE = 'val'     # 'val' = 验证集图; 'new' = 没标过的新图
 CONF = 0.5       # 置信度阈值

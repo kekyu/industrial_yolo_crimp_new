@@ -13,7 +13,11 @@ sys.stdout.reconfigure(encoding='utf-8')   # 远程输出含 emoji, GBK 会崩
 # noinspection PyUnresolvedReferences
 import paramiko
 
-HOST, PORT, USER, PWD = 'connect.westc.seetacloud.com', 54372, 'root', 'FUK5ffk80ft2'
+# 连接信息从环境变量读取, 不要写进仓库
+HOST = os.environ.get('AUTODL_HOST', '')
+PORT = int(os.environ.get('AUTODL_PORT', '0') or 0)
+USER = os.environ.get('AUTODL_USER', 'root')
+PWD = os.environ.get('AUTODL_PWD', '')
 PY = '/root/miniconda3/envs/industrialyolo/bin/python'
 WEIGHTS = '/root/autodl-tmp/crimp/yolo_dataset/runs/crimp_seg_v1/weights/best.pt'
 REMOTE_SCRIPT = '/root/autodl-tmp/crimp/scripts/export_onnx.py'

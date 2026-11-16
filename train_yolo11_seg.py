@@ -8,8 +8,8 @@
   1. 先把数据传到 AutoDL(任选一种):
      a) PyCharm: Tools → Deployment → 配置 SFTP 后右键文件夹 Upload
      b) 命令行 scp(在本地终端执行, 换成你自己的 AutoDL 机器地址):
-        scp -r "C:/Users/Leona keke/Desktop/images(1)/label" root@你的AutoDL:/root/autodl-tmp/crimp/
-        scp -r "C:/Users/Leona keke/Desktop/wuqi数据标注" root@你的AutoDL:/root/autodl-tmp/crimp/images
+        scp -r "<本地数据目录>/label" root@你的AutoDL:/root/autodl-tmp/crimp/
+        scp -r "<本地数据目录>/images" root@你的AutoDL:/root/autodl-tmp/crimp/images
   2. PyCharm 解释器选 AutoDL 的远程 Python(已配好), 直接 Run 本文件。
      (远程解释器模式下 PyCharm 会自动把本文件同步到远程再执行)
   3. 首次运行会自动下载 yolo11m-seg.pt 预训练权重, 之后开始训练。
@@ -25,8 +25,8 @@ from collections import Counter, defaultdict
 
 # ==================== 配置区(只需要改这里)====================
 # --- 数据位置:本机(Windows) ---
-# JSON_DIR = r'C:\Users\Leona keke\Desktop\images(1)\label'   # LabelMe json 文件夹(34 个)
-# IMG_DIR  = r'C:\Users\Leona keke\Desktop\wuqi数据标注'        # 原图文件夹(34 张)
+# JSON_DIR = r'<本地数据目录>\label'   # LabelMe json 文件夹
+# IMG_DIR  = r'<本地数据目录>\images'  # 原图文件夹
 
 # --- 数据位置:AutoDL 远程 ---
 # 尽量改成你实际的路径;记不清/路径里多了一层 crimp 也没关系——

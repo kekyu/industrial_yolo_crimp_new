@@ -5,7 +5,11 @@ import time
 
 import paramiko
 
-HOST, PORT, USER, PWD = 'connect.westb.seetacloud.com', 15802, 'root', 'mZjYfTFh+PCj'  # AutoDL 每次重开机后端口/密码可能变, 去控制台复制最新 ssh 命令更新这里
+# 连接信息从环境变量读取, 不要写进仓库
+HOST = os.environ.get('AUTODL_HOST', '')
+PORT = int(os.environ.get('AUTODL_PORT', '0') or 0)
+USER = os.environ.get('AUTODL_USER', 'root')
+PWD = os.environ.get('AUTODL_PWD', '')
 PROJ = '/tmp/pycharm_project_0cd857b5'
 RUNS = '/root/autodl-tmp/crimp/yolo_dataset/runs/crimp_seg_v1'
 CSV = RUNS + '/results.csv'

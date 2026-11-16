@@ -47,7 +47,7 @@ _qwen_model = os.environ.get("CRIMP_QWEN_MODEL", "Qwen/Qwen3.5-35B-A3B")
 # 2. 读取自己的规格书图片
 # =========================
 
-image_path = r"C:\Users\Leona keke\Downloads\ChatGPT Image Sep 30, 2026, 09_43_43 PM.png"
+image_path = os.environ.get('QWEN_TEST_IMAGE', 'spec_sheet.png')  # 换成自己的规格书图片路径
 
 with open(image_path, "rb") as f:
     image_data = base64.b64encode(f.read()).decode("utf-8")

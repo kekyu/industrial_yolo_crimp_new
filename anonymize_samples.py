@@ -37,9 +37,9 @@ def part_of(stem):
 
 def main():
     ap = argparse.ArgumentParser(description='样本脱敏：料号 -> sample-NN')
-    ap.add_argument('--src', default=r'C:\Users\Leona keke\Desktop\testpic',
+    ap.add_argument('--src', default='data/samples',
                     help='真实样本目录（只读，不会被修改）')
-    ap.add_argument('--dst', default=r'C:\Users\Leona keke\Desktop\testpic_anonymized',
+    ap.add_argument('--dst', default='data/samples_anonymized',
                     help='脱敏输出目录（对照表也写在这里）')
     args = ap.parse_args()
     src, dst = Path(args.src), Path(args.dst)
