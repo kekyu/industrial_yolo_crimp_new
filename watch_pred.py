@@ -13,8 +13,11 @@ import sys
 import time
 
 # ==================== 配置区 ====================
-HOST, PORT, USER, PWD = 'connect.westc.seetacloud.com', 54372, 'root', 'FUK5ffk80ft2'
-# AutoDL 实例重启后 ssh 命令会变, 连不上了就把上面一行换成控制台最新的
+# 连接信息从环境变量读取, 不要写进仓库
+HOST = os.environ.get('AUTODL_HOST', '')
+PORT = int(os.environ.get('AUTODL_PORT', '0') or 0)
+USER = os.environ.get('AUTODL_USER', 'root')
+PWD = os.environ.get('AUTODL_PWD', '')
 POLL_SEC = 30            # 每隔多少秒检查一次远程
 # 远程输出目录 -> 本地文件夹。PyCharm 直接 Run 的默认输出是 pred_output(等同 new)
 REMOTE_MAP = {
