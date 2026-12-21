@@ -152,18 +152,9 @@ def _thumb(image_path, box_w, box_h):
     return Image(str(path), width=width * scale, height=height * scale)
 
 
-def _info_table(artifact, batch, styles):
+def _kv_table(item, styles):
+    """两列信息表（键 / 值）。批次报告与单图报告共用。"""
     font = _font()
-    item = [
-        ("批次", "%s %s" % ((batch or {}).get("no", ""),
-                            (batch or {}).get("name", ""))),
-        ("批次时间", (batch or {}).get("created_at", "") or "未记录"),
-        ("生成时间", artifact.get("generated_at", "")),
-        ("判定单位", artifact.get("unit", "")),
-        ("限值来源", (artifact.get("limits") or {}).get("source", "")),
-        ("语言模型", ("已使用（%s）" % (artifact.get("llm") or {}).get("model", ""))
-         if (artifact.get("llm") or {}).get("used") else "未使用"),
-    ]
     data = [[Paragraph(escape(key), styles["cell"]),
              Paragraph(escape(str(value)), styles["cell"])]
             for key, value in item]
@@ -179,6 +170,41 @@ def _info_table(artifact, batch, styles):
         ("FONTNAME", (0, 0), (-1, -1), font),
     ]))
     return table
+
+
+def _info_table(artifact, batch, styles):
+    item = [
+        ("批次", "%s %s" % ((batch or {}).get("no", ""),
+                            (batch or {}).get("name", ""))),
+        ("批次时间", (batch or {}).get("created_at", "") or "未记录"),
+        ("生成时间", artifact.get("generated_at", "")),
+        ("判定单位", artifact.get("unit", "")),
+        ("限值来源", (artifact.get("limits") or {}).get("source", "")),
+        ("语言模型", ("已使用（%s）" % (artifact.get("llm") or {}).get("model", ""))
+         if (artifact.get("llm") or {}).get("used") else "未使用"),
+    ]
+    return _kv_table(item, styles)
+
+
+def _single_info_table(artifact, record, styles):
+    """单图报告的信息表：数据来源是"某条检测记录"，不写批次字段。"""
+    result_text = {"ok": "合格", "ng": "不合格"}
+    item = [
+        ("检测记录", "#%s" % (record or {}).get("id", "")),
+        ("检测时间", (record or {}).get("created_at", "") or "未记录"),
+        ("端子型号", (record or {}).get("article") or "未指定（全局限值）"),
+        ("图片文件", (record or {}).get("image_name") or "未保存原图"),
+        ("人工最终判定", result_text.get((record or {}).get("human_result"),
+                                         "未判定")),
+        ("算法判定", result_text.get((record or {}).get("algorithm_result"),
+                                     "未判定")),
+        ("生成时间", artifact.get("generated_at", "")),
+        ("判定单位", artifact.get("unit", "")),
+        ("限值来源", (artifact.get("limits") or {}).get("source", "")),
+        ("语言模型", ("已使用（%s）" % (artifact.get("llm") or {}).get("model", ""))
+         if (artifact.get("llm") or {}).get("used") else "未使用"),
+    ]
+    return _kv_table(item, styles)
 
 
 def _sample_rows(samples, styles):
@@ -331,3 +357,90 @@ def build_from_report(db, batch_id, out_dir, report_id=None):
     out = Path(out_dir) / ("report_batch_%s.pdf" % batch_id)
     return build_pdf(artifact, samples, batch, out,
                      report_id=report_id or report["id"])
+
+
+def build_from_report_id(db, report_id, out_dir):
+    """按报告 id 出 PDF（历史报告清单里点某一份，而不是该批最新一份）。"""
+    report = db.get_report(report_id)
+    if report is None:
+        return None
+    batch_id = report["batch_id"]
+    artifact = json.loads(report["artifact_json"])
+    artifact["markdown"] = report.get("markdown") or ""
+    samples = db.list_samples(batch_id)
+    batch = db.get_batch(batch_id) or {"id": batch_id}
+    out = Path(out_dir) / ("report_batch_%s_%s.pdf" % (batch_id, report_id))
+    return build_pdf(artifact, samples, batch, out, report_id=report["id"])
+
+
+def build_single_pdf(artifact, record, sample, out_path, report_id=None):
+    """单图报告 PDF：信息表 + 缩略图 + 指标对比表 + 异常项 + AI 建议。"""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    styles = _styles()
+    font = _font()
+    record_id = (record or {}).get("id", "")
+    footer = "单图诊断报告 · 记录 #%s · 报告 %s" % (
+        record_id, report_id if report_id is not None else "未入库")
+
+    def on_page(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(font, 7.5)
+        canvas.setFillColor(colors.HexColor("#7b8496"))
+        canvas.drawString(18 * mm, 10 * mm, footer)
+        canvas.drawRightString(192 * mm, 10 * mm, "第 %d 页" % doc.page)
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(
+        str(out_path), pagesize=A4,
+        leftMargin=18 * mm, rightMargin=18 * mm,
+        topMargin=16 * mm, bottomMargin=18 * mm,
+        title="单图诊断报告", author="压接质量工作台")
+    sections = _sections(artifact.get("markdown", ""))
+    flow = [Paragraph("单图诊断报告", styles["title"]), Spacer(1, 2 * mm)]
+    flow.append(_single_info_table(artifact, record, styles))
+    flow.append(Spacer(1, 4 * mm))
+
+    flow.append(Paragraph("一、图片信息", styles["h2"]))
+    if sample:
+        flow.extend(_sample_rows([sample], styles))
+    else:
+        flow.append(Paragraph("该记录没有保存原图。", styles["body"]))
+
+    flow.append(Paragraph("二、检测指标与规格限值对比", styles["h2"]))
+    flow.append(_detail_table([sample] if sample else [], styles))
+
+    flow.append(Paragraph("三、异常项目", styles["h2"]))
+    flow.extend(_failed_lines(artifact, styles))
+
+    flow.append(Paragraph("四、AI 诊断建议", styles["h2"]))
+    flow.extend(_flow_lines(sections.get("四、AI 诊断建议", []), styles))
+
+    flow.append(Paragraph("五、工艺知识条款", styles["h2"]))
+    flow.extend(_flow_lines(sections.get("五、工艺知识条款", []), styles))
+
+    doc.build(flow, onFirstPage=on_page, onLaterPages=on_page)
+    return out_path
+
+
+def build_single_from_report(db, report_id, out_dir):
+    """按单图报告 id 出 PDF。样本缩略图用记录里保存的原图。"""
+    report = db.get_single_report(report_id)
+    if report is None:
+        return None
+    artifact = json.loads(report["artifact_json"])
+    artifact["markdown"] = report.get("markdown") or ""
+    record = db.get_detection_record(report["record_id"]) or {}
+    record_view = {
+        "id": record.get("id"),
+        "created_at": record.get("created_at") or "",
+        "article": record.get("article") or "",
+        "image_name": Path(record.get("image_path") or "").name,
+        "human_result": record.get("human_result") or "",
+        "algorithm_result": record.get("algorithm_result") or "",
+    }
+    sample = dict(artifact.get("sample") or {})
+    sample["image_path"] = record.get("image_path") or ""
+    out = Path(out_dir) / ("report_single_%s.pdf" % report_id)
+    return build_single_pdf(artifact, record_view, sample, out,
+                            report_id=report["id"])

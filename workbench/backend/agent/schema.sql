@@ -75,6 +75,22 @@ CREATE TABLE IF NOT EXISTS reports (
     guard_checked INTEGER DEFAULT 0
 );
 
+-- 单图诊断报告：挂在 detection_records（单图人工确认记录）下。
+-- 不塞进 reports 表：那张表的 batch_id 是 NOT NULL 且外键指向 batches，
+-- 单图报告塞进去就等于给它编了一个批次，数据来源就错了。
+CREATE TABLE IF NOT EXISTS single_reports (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id     INTEGER NOT NULL REFERENCES detection_records(id) ON DELETE CASCADE,
+    created_at    TEXT NOT NULL,
+    markdown      TEXT NOT NULL,
+    artifact_json TEXT NOT NULL,
+    llm_used      INTEGER DEFAULT 0,
+    llm_model     TEXT DEFAULT '',
+    llm_reason    TEXT DEFAULT '',
+    guard_ok      INTEGER DEFAULT 0,
+    guard_checked INTEGER DEFAULT 0
+);
+
 -- 对话与消息：问过什么、答的什么、当时数字校验过没有
 CREATE TABLE IF NOT EXISTS conversations (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,5 +132,6 @@ CREATE TABLE IF NOT EXISTS detection_records (
 CREATE INDEX IF NOT EXISTS idx_samples_batch ON samples(batch_id);
 CREATE INDEX IF NOT EXISTS idx_metrics_sample ON metrics(sample_id);
 CREATE INDEX IF NOT EXISTS idx_reports_batch ON reports(batch_id);
+CREATE INDEX IF NOT EXISTS idx_single_reports_record ON single_reports(record_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_detection_records_time ON detection_records(id);

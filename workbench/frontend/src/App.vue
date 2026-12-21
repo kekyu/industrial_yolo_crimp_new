@@ -1,6 +1,7 @@
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { mdToHtml } from './utils/markdown.js'
 
 // 数据面板图表组件：按需懒加载, echarts 单独分包, 不拖慢首屏
 const StatsPanel = defineAsyncComponent(() => import('./components/StatsPanel.vue'))
@@ -114,7 +115,7 @@ async function loadFeatures() {
 }
 
 // ---- 仪器风三段式布局：侧边导航切换 + 顶栏状态灯 + 底部结果条 ----
-const activeNav = ref('single')    // single | batch | history | data | stats | trace | regression
+const activeNav = ref('single')    // single | batch | history | stats | data | trace | regression | chat | report
 const sysOnline = ref(false)
 const statsData = ref(null)        // GET /api/stats/dashboard 聚合数据
 // trace/regression 首次切到才挂载（v-if 控制）, 避免进页面就请求
@@ -126,6 +127,9 @@ function switchNav(name) {
   if (name === 'stats') loadStats()
   if (name === 'trace') traceMounted.value = true
   if (name === 'regression') regressionMounted.value = true
+  if (name === 'chat') { loadBatches(); loadAiConfig(); loadHealth() }
+  if (name === 'report') loadReportCenter()
+  if (name === 'data') loadRuleCards()
 }
 async function loadStats() {
   try {
@@ -595,9 +599,31 @@ function batchMainNext() {
 }
 
 // ---- 端子型号 / 规格书 Rule Card（按型号选限值判定）----
-const ruleCards = ref([])          // [{article, card_path, limits_ready}]
+const ruleCards = ref([])          // [{article, card_path, limits_ready, limits, unit}]
 const batchArticle = ref('')       // 本次批量检测选用的型号, '' = 用全局限值
 const uploadingCard = ref(false)
+// 数据管理页：选中型号 → 看该型号的规格限值
+const selectedCardArticle = ref('')
+const LIMIT_LABEL = { CH: '压接高度 Ch', CWM: '可测压接宽度 Cw',
+                      AW: '支撑角 αw', LA: '压接间距 La', BT: '基材厚度 Bt' }
+const selectedCard = computed(() =>
+  ruleCards.value.find(c => c.article === selectedCardArticle.value) || null)
+const cardLimitRows = computed(() => {
+  const card = selectedCard.value
+  if (!card) return []
+  return Object.keys(LIMIT_LABEL).map(key => {
+    const block = (card.limits || {})[key] || {}
+    const lower = block.lower
+    const upper = block.upper
+    return {
+      key,
+      label: LIMIT_LABEL[key],
+      lower: lower === undefined || lower === null ? '—' : lower,
+      upper: upper === undefined || upper === null ? '—' : upper,
+      unit: block.unit || card.unit || '—',
+    }
+  })
+})
 
 // ---- 批量逐张复核 ----
 const reviewOpen = ref(false)            // 复核对话框开关
@@ -690,11 +716,35 @@ const batchNameInput = ref('')
 const chatInput = ref('')
 const chatBusy = ref(false)
 const chatMessages = ref([])          // [{role, content}]
+const chatStreamEl = ref(null)        // 聊天记录滚动容器
 const reportMd = ref('')              // 诊断报告 markdown
-const reportBatchId = ref(null)       // 当前预览的批次（PDF 预览按批次取）
+const reportPreviewBatchId = ref(null) // 批量检测页的 PDF 预览按批次取
 const reportLoading = ref(false)
 const reportDialog = ref(false)
 const aiConfigOk = ref(false)         // 有没有配 API key
+
+// 当前批次的简要检测信息（问答页顶部展示）
+const chatBatchInfo = computed(() =>
+  batches.value.find(b => b.id === currentBatchId.value) || null)
+
+// 聊天记录滚到底：新消息/长回答渲染后都要贴底
+async function scrollChatToBottom() {
+  await nextTick()
+  const el = chatStreamEl.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+// 切换问答批次：上下文跟着换，旧对话清掉（与原数据管理页行为一致）
+function onChatBatchChange() {
+  chatMessages.value = []
+}
+
+// 快捷提问：直接发出去，省得手打
+function askQuick(question) {
+  if (chatBusy.value) return
+  chatInput.value = question
+  sendChat()
+}
 
 async function loadBatches() {
   try {
@@ -775,32 +825,6 @@ async function saveToBatch() {
   }
 }
 
-// 生成诊断报告
-async function generateReport() {
-  if (!currentBatchId.value) {
-    ElMessage.warning('请先选择或创建一个批次')
-    return
-  }
-  reportLoading.value = true
-  try {
-    const res = await fetch('/api/report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ batch_id: currentBatchId.value, use_llm: aiConfigOk.value }),
-    })
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
-    const data = await res.json()
-    reportMd.value = data.markdown || ''
-    reportBatchId.value = data.batch_id
-    reportDialog.value = true
-    ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
-  } catch (e) {
-    ElMessage.error(e.message || '生成报告失败')
-  } finally {
-    reportLoading.value = false
-  }
-}
-
 // 批量检测完成后一键生成 AI 文档（直接用 worker 自动入库的 db_batch_id）
 async function generateBatchReport() {
   if (!batch.value || !batch.value.db_batch_id) {
@@ -817,7 +841,7 @@ async function generateBatchReport() {
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
     const data = await res.json()
     reportMd.value = data.markdown || ''
-    reportBatchId.value = data.batch_id
+    reportPreviewBatchId.value = data.batch_id
     reportDialog.value = true
     ElMessage.success('诊断报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
     await loadBatches()
@@ -831,11 +855,12 @@ async function generateBatchReport() {
 // 发送聊天消息
 async function sendChat() {
   const q = chatInput.value.trim()
-  if (!q) return
+  if (!q || chatBusy.value) return
   chatMessages.value.push({ role: 'user', content: q })
   const history = chatMessages.value.slice(-6)
   chatInput.value = ''
   chatBusy.value = true
+  scrollChatToBottom()
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
@@ -850,7 +875,176 @@ async function sendChat() {
     chatMessages.value.push({ role: 'assistant', content: '问答失败：' + (e.message || '') })
   } finally {
     chatBusy.value = false
+    scrollChatToBottom()
   }
+}
+
+// ---- 诊断报告页：批次报告 / 单图报告统一管理 ----
+// 两类报告在后端分表存放（reports / single_reports），这里只按 kind 区分展示与操作。
+const reportTab = ref('batch')            // 生成区：batch | single
+const reportFilter = ref('all')           // 历史报告筛选：all | batch | single
+const reportList = ref([])                // 历史报告清单
+const reportCounts = ref({ all: 0, batch: 0, single: 0 })
+const reportListLoading = ref(false)
+const reportDetail = ref(null)            // 当前查看的报告详情
+const reportDetailLoading = ref(false)
+const reportBatchId = ref(null)           // 生成区选中的批次
+const reportRecordId = ref(null)          // 生成区选中的单图记录
+const reportGenLoading = ref(false)
+const reportSingleLoading = ref(false)
+
+const reportBatchInfo = computed(() =>
+  batches.value.find(b => b.id === reportBatchId.value) || null)
+const reportRecordInfo = computed(() =>
+  records.value.find(r => r.id === reportRecordId.value) || null)
+const filteredReports = computed(() =>
+  reportFilter.value === 'all'
+    ? reportList.value
+    : reportList.value.filter(r => r.kind === reportFilter.value))
+
+function loadReportCenter() {
+  loadBatches()
+  loadRecords()
+  loadReports()
+}
+
+async function loadReports() {
+  reportListLoading.value = true
+  try {
+    const res = await fetch('/api/reports?limit=200')
+    if (!res.ok) throw new Error('加载失败')
+    const data = await res.json()
+    reportList.value = data.reports || []
+    reportCounts.value = data.counts || { all: 0, batch: 0, single: 0 }
+  } catch (e) {
+    ElMessage.error('历史报告加载失败：' + (e.message || ''))
+  } finally {
+    reportListLoading.value = false
+  }
+}
+
+function selectReportBatch(b) { reportBatchId.value = b.id }
+function selectSingleRecord(r) { reportRecordId.value = r.id }
+
+function onReportTabChange(tab) {
+  if (tab === 'single') loadRecords()
+  else loadBatches()
+}
+
+function reportRowKey(row) { return row ? row.kind + '-' + row.id : '' }
+
+// 生成批次报告：复用原有 /api/report（报告入库，重复生成不会覆盖旧报告）
+async function generateBatchReportFor(batchId) {
+  if (!batchId) {
+    ElMessage.warning('请先选择一个批次')
+    return
+  }
+  reportGenLoading.value = true
+  try {
+    const res = await fetch('/api/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_id: batchId, use_llm: aiConfigOk.value }),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
+    const data = await res.json()
+    ElMessage.success('批次报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
+    await Promise.all([loadReports(), loadBatches()])
+    if (data.report_id) await openReportDetail({ kind: 'batch', id: data.report_id })
+  } catch (e) {
+    ElMessage.error(e.message || '生成批次报告失败')
+  } finally {
+    reportGenLoading.value = false
+  }
+}
+
+// 生成单张报告：只关联这条检测记录，不写进任何批次
+async function generateSingleReportFor(recordId) {
+  if (!recordId) {
+    ElMessage.warning('请先选择一条单图检测记录')
+    return
+  }
+  reportSingleLoading.value = true
+  try {
+    const res = await fetch('/api/reports/single', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ record_id: recordId, use_llm: aiConfigOk.value }),
+    })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '生成失败')
+    const data = await res.json()
+    ElMessage.success('单张报告已生成' + (data.llm_used ? '（AI 分析）' : '（模板）'))
+    await loadReports()
+    await openReportDetail({ kind: 'single', id: data.report_id })
+  } catch (e) {
+    ElMessage.error(e.message || '生成单张报告失败')
+  } finally {
+    reportSingleLoading.value = false
+  }
+}
+
+async function openReportDetail(row) {
+  if (!row) return
+  reportDetailLoading.value = true
+  try {
+    const res = await fetch('/api/reports/' + row.kind + '/' + row.id)
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '报告不存在')
+    reportDetail.value = await res.json()
+  } catch (e) {
+    reportDetail.value = null
+    ElMessage.error(e.message || '报告读取失败')
+  } finally {
+    reportDetailLoading.value = false
+  }
+}
+
+async function removeReport(row) {
+  if (!row) return
+  try {
+    const res = await fetch('/api/reports/' + row.kind + '/' + row.id, { method: 'DELETE' })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '删除失败')
+    ElMessage.success('已删除' + (row.kind === 'batch' ? '批次报告' : '单张报告'))
+    if (reportDetail.value && reportDetail.value.kind === row.kind
+        && reportDetail.value.id === row.id) {
+      reportDetail.value = null
+    }
+    await loadReports()
+  } catch (e) {
+    ElMessage.error(e.message || '删除报告失败')
+  }
+}
+
+function regenerateReport(row) {
+  if (!row) return
+  if (row.kind === 'batch') {
+    reportBatchId.value = row.batch_id
+    generateBatchReportFor(row.batch_id)
+  } else {
+    reportRecordId.value = row.record_id
+    generateSingleReportFor(row.record_id)
+  }
+}
+
+function openReportPdf(row) {
+  if (!row) return
+  window.open('/api/reports/' + row.kind + '/' + row.id + '/pdf', '_blank')
+}
+
+function downloadReportMd() {
+  const row = reportDetail.value
+  if (!row || !row.markdown) return
+  const blob = new Blob([row.markdown], { type: 'text/markdown;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = 'crimp_report_' + row.kind + '_' + row.id + '.md'
+  a.click()
+  URL.revokeObjectURL(a.href)
+}
+
+// 报告复核：批次报告 → 打开该批次逐张复核；单张报告 → 回看原始检测记录
+function reviewReportBatch(row) {
+  if (!row || !row.batch_id) return
+  openDbBatchReview(row.batch_id, row.title)
 }
 
 function downloadReport() {
@@ -865,10 +1059,10 @@ function downloadReport() {
 
 // 导出 PDF：正文每样一行缩略图，离线也能看
 function downloadReportPdf() {
-  if (!reportBatchId.value) return
+  if (!reportPreviewBatchId.value) return
   const a = document.createElement('a')
-  a.href = '/api/report/' + reportBatchId.value + '/pdf'
-  a.download = 'crimp_report_' + reportBatchId.value + '.pdf'
+  a.href = '/api/report/' + reportPreviewBatchId.value + '/pdf'
+  a.download = 'crimp_report_' + reportPreviewBatchId.value + '.pdf'
   a.click()
 }
 
@@ -885,6 +1079,10 @@ async function loadRuleCards() {
     if (res.ok) {
       const data = await res.json()
       ruleCards.value = data.cards || []
+      // 默认选中第一个型号，右侧限值表直接有内容可看
+      if (!ruleCards.value.some(c => c.article === selectedCardArticle.value)) {
+        selectedCardArticle.value = ruleCards.value.length ? ruleCards.value[0].article : ''
+      }
     }
   } catch (e) { /* 忽略, 下次打开再试 */ }
 }
@@ -1101,7 +1299,7 @@ function reviewTagType(status) {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page" :class="{ 'page-fill': activeNav === 'chat' || activeNav === 'report' }">
     <header class="topbar">
       <div class="brand">
         <div class="brand-main"><span class="brand-logo">◈</span>CrimpVision</div>
@@ -1119,8 +1317,8 @@ function reviewTagType(status) {
         <span class="status-chip" :class="aiConfigOk ? 'on' : 'off'">
           <i class="dot"></i>AI COPILOT{{ aiConfigOk ? '' : ' 无密钥' }}
         </span>
-        <el-button type="primary" plain class="ai-quick" @click="switchNav('data')">
-          AI 问答 / 报告
+        <el-button type="primary" plain class="ai-quick" @click="switchNav('chat')">
+          AI 智能问答
         </el-button>
       </div>
     </header>
@@ -1135,10 +1333,14 @@ function reviewTagType(status) {
         <div class="nav-item" :class="{ active: activeNav === 'batch' }" @click="switchNav('batch')">批量检测</div>
         <div class="nav-item" :class="{ active: activeNav === 'history' }" @click="switchNav('history')">历史记录</div>
         <div class="nav-item" :class="{ active: activeNav === 'stats' }" @click="switchNav('stats')">数据面板</div>
-        <div class="nav-item" :class="{ active: activeNav === 'data' }" @click="switchNav('data')">数据管理</div>
+        <div class="side-label">数据管理</div>
+        <div class="nav-item" :class="{ active: activeNav === 'data' }" @click="switchNav('data')">规格书与限值</div>
         <div class="side-label">质量护栏</div>
         <div class="nav-item" :class="{ active: activeNav === 'trace' }" @click="switchNav('trace')">检测追溯</div>
         <div class="nav-item" :class="{ active: activeNav === 'regression' }" @click="switchNav('regression')">固定回归</div>
+        <div class="side-label">AI 智能辅助</div>
+        <div class="nav-item" :class="{ active: activeNav === 'chat' }" @click="switchNav('chat')">AI 智能问答</div>
+        <div class="nav-item" :class="{ active: activeNav === 'report' }" @click="switchNav('report')">诊断报告</div>
       </aside>
       <main class="content">
         <section v-show="activeNav === 'single'" class="view">
@@ -1543,10 +1745,14 @@ function reviewTagType(status) {
           <el-empty v-else description="暂无统计数据，先跑一次检测并人工确认" />
         </section>
 
-        <!-- 数据管理 -->
+        <!-- 数据管理：只负责规格书与规格限值 -->
         <section v-show="activeNav === 'data'" class="view">
+          <div class="stats-title">
+            <span class="stats-title-main">数据管理</span>
+            <span class="stats-title-sub">SPECIFICATION &amp; LIMITS</span>
+          </div>
           <el-row :gutter="16">
-            <el-col :span="9">
+            <el-col :span="10">
               <el-card shadow="never">
                 <template #header>规格书管理</template>
                 <el-upload :show-file-list="false" :auto-upload="true"
@@ -1554,9 +1760,11 @@ function reviewTagType(status) {
                            accept=".jpg,.jpeg,.png,.bmp" :disabled="batchBusy">
                   <el-button :loading="uploadingCard">上传规格书（自动建档 + 生成限值）</el-button>
                 </el-upload>
-                <p class="ai-hint">支持 型号名.jpg/png；上传后自动识别限值，批量检测中可选该型号</p>
+                <p class="ai-hint">支持 型号名.jpg/png；上传后自动识别限值，单图检测、批量检测与报告都按该型号限值判定</p>
                 <ul v-if="ruleCards.length" class="rc-list">
-                  <li v-for="c in ruleCards" :key="c.article" class="rc-item">
+                  <li v-for="c in ruleCards" :key="c.article"
+                      :class="['rc-item', 'rc-selectable', { active: selectedCardArticle === c.article }]"
+                      @click="selectedCardArticle = c.article">
                     <span class="rc-name">{{ c.article }}</span>
                     <el-tag :type="c.limits_ready ? 'success' : 'warning'" size="small">
                       {{ c.limits_ready ? '限值就绪' : '限值未就绪' }}
@@ -1566,76 +1774,312 @@ function reviewTagType(status) {
                 <p v-else class="empty-hint">还没有规格书卡片</p>
               </el-card>
             </el-col>
-            <el-col :span="15">
-              <el-card shadow="never" class="data-ai-card">
-                <template #header>AI 质量问答 & 诊断报告</template>
-                <div class="ai-panel">
-                  <div class="ai-section">
-                    <div class="ai-label">当前批次</div>
-                    <el-select v-model="currentBatchId" placeholder="选择批次" clearable size="small"
-                               style="width:100%" @change="chatMessages = []">
-                      <el-option v-for="b in batches" :key="b.id"
-                                 :label="b.name + ' (' + b.sample_count + '样)'" :value="b.id" />
-                    </el-select>
-                    <el-button type="primary" size="small" class="report-btn"
-                               :loading="reportLoading" @click="generateReport"
-                               :disabled="!currentBatchId">
-                      生成诊断报告
-                    </el-button>
+            <el-col :span="14">
+              <el-card shadow="never">
+                <template #header>
+                  <div class="limits-head">
+                    <span>规格限值管理</span>
+                    <span class="measure-sub">SPEC LIMITS</span>
                   </div>
-
-                  <div class="ai-section">
-                    <div class="ai-label">
-                      批次管理 <span class="batch-count">（{{ batches.length }} 批）</span>
-                    </div>
-                    <div v-if="!batches.length" class="empty-hint">尚无入库批次</div>
-                    <ul v-else class="batch-list">
-                      <li v-for="b in batches" :key="b.id" class="batch-item">
-                        <div class="batch-item-info">
-                          <div class="batch-item-name" :title="b.name">{{ b.name }}</div>
-                          <div class="batch-item-meta">{{ b.sample_count }} 样 · {{ b.created_at }}</div>
-                        </div>
-                        <el-button type="warning" size="small" plain
-                                   :disabled="!b.sample_count"
-                                   @click="openDbBatchReview(b.id, b.name)">复核</el-button>
-                        <el-popconfirm title="确认删除？该批次的样本/指标/报告都会一起删掉，不可恢复"
-                                       confirm-button-text="删除" cancel-button-text="取消"
-                                       confirm-button-type="danger" width="240"
-                                       @confirm="deleteBatch(b.id, b.name)">
-                          <template #reference>
-                            <el-button type="danger" size="small" plain>删除</el-button>
-                          </template>
-                        </el-popconfirm>
-                      </li>
-                    </ul>
+                </template>
+                <template v-if="selectedCard">
+                  <div class="limits-article">
+                    <b>{{ selectedCard.article }}</b>
+                    <el-tag size="small" effect="plain">{{ selectedCard.unit || '单位未记录' }}</el-tag>
                   </div>
-
-                  <el-divider />
-
-                  <div class="chat-area">
-                    <div v-for="(msg, i) in chatMessages" :key="i"
-                         :class="['chat-msg', msg.role]">
-                      <div class="chat-bubble">{{ msg.content }}</div>
-                    </div>
-                    <div v-if="chatBusy" class="chat-msg assistant">
-                      <div class="chat-bubble">思考中…</div>
-                    </div>
-                  </div>
-
-                  <div class="chat-input-row">
-                    <el-input v-model="chatInput" placeholder="问：这批哪些超标？/ CWM 中位数多少？"
-                              size="large" @keyup.enter="sendChat" :disabled="chatBusy" />
-                    <el-button type="primary" size="large" @click="sendChat" :loading="chatBusy">
-                      发送
-                    </el-button>
-                  </div>
-                  <p class="ai-hint">
-                    数字由程序写入，AI 只做定性分析；无密钥时走关键词查询。
+                  <el-table :data="cardLimitRows" size="small" border class="limits-table">
+                    <el-table-column prop="label" label="指标" width="150" />
+                    <el-table-column prop="lower" label="下限" align="center" />
+                    <el-table-column prop="upper" label="上限" align="center" />
+                    <el-table-column prop="unit" label="单位" width="90" align="center" />
+                  </el-table>
+                  <p v-if="selectedCard.base_thickness_mm" class="ai-hint">
+                    基材厚度标称值：{{ selectedCard.base_thickness_mm }} mm（用于长度项的像素→毫米标定）
                   </p>
-                </div>
+                  <p class="ai-hint">
+                    限值来自上传规格书的自动识别；判定始终在服务端按限值执行，页面只做展示。
+                  </p>
+                </template>
+                <el-empty v-else description="选择左侧型号查看规格限值" :image-size="60" />
               </el-card>
             </el-col>
           </el-row>
+        </section>
+
+        <!-- AI 智能问答：独立整页，聊天区占满可用宽高 -->
+        <section v-show="activeNav === 'chat'" class="view view-chat">
+          <div class="chat-page">
+            <el-card shadow="never" class="chat-head-card">
+              <div class="chat-head">
+                <div class="chat-head-left">
+                  <div class="page-title">
+                    <span class="page-title-main">AI 智能问答</span>
+                    <span class="page-title-sub">AI QUALITY ASSISTANT</span>
+                  </div>
+                  <div class="chat-status">
+                    <el-tag :type="aiConfigOk ? 'success' : 'info'" size="small" effect="light">
+                      {{ aiConfigOk ? 'AI 助手在线 · 大模型已配置' : 'AI 助手在线 · 关键词模式（无密钥）' }}
+                    </el-tag>
+                    <el-tag :type="sysOnline ? 'success' : 'danger'" size="small" effect="plain">
+                      {{ sysOnline ? '后端在线' : '后端离线' }}
+                    </el-tag>
+                  </div>
+                </div>
+                <div class="chat-batch-box">
+                  <el-select v-model="currentBatchId" clearable size="small"
+                             class="chat-batch-select" placeholder="选择检测批次（可选）"
+                             @change="onChatBatchChange">
+                    <el-option v-for="b in batches" :key="b.id"
+                               :label="b.name + ' (' + b.sample_count + '样)'" :value="b.id" />
+                  </el-select>
+                  <div v-if="chatBatchInfo" class="chat-batch-meta">
+                    批次时间 {{ chatBatchInfo.created_at }} · 样本 {{ chatBatchInfo.sample_count }} 个
+                    · 超标 {{ chatBatchInfo.failed_samples }} 个
+                  </div>
+                  <div v-else class="chat-batch-meta">
+                    未指定批次：AI 将基于全部历史检测记录回答
+                  </div>
+                </div>
+              </div>
+            </el-card>
+
+            <div ref="chatStreamEl" class="chat-stream">
+              <div v-if="!chatMessages.length" class="chat-empty">
+                <div class="chat-empty-title">向 AI 提问当前批次的检测结果</div>
+                <div class="chat-empty-sub">
+                  回答基于数据库里的真实检测数据（不是模拟数据）；可指定批次，也可直接问全部历史记录。
+                </div>
+                <div class="chat-suggest">
+                  <button class="chat-chip" @click="askQuick('这批哪些指标超标？')">这批哪些指标超标？</button>
+                  <button class="chat-chip" @click="askQuick('CWM 的中位数是多少？')">CWM 的中位数是多少？</button>
+                  <button class="chat-chip" @click="askQuick('这批的整体判定情况如何？')">这批整体判定如何？</button>
+                </div>
+              </div>
+              <div v-for="(msg, i) in chatMessages" :key="i" :class="['chat-msg', msg.role]">
+                <div v-if="msg.role === 'assistant'" class="chat-avatar">AI</div>
+                <div class="chat-bubble">
+                  <div v-if="msg.role === 'assistant'" class="md-body" v-html="mdToHtml(msg.content)"></div>
+                  <template v-else>{{ msg.content }}</template>
+                </div>
+                <div v-if="msg.role === 'user'" class="chat-avatar user">我</div>
+              </div>
+              <div v-if="chatBusy" class="chat-msg assistant">
+                <div class="chat-avatar">AI</div>
+                <div class="chat-bubble chat-thinking">思考中…</div>
+              </div>
+            </div>
+
+            <div class="chat-composer">
+              <el-input v-model="chatInput" type="textarea" :rows="3" resize="none"
+                        class="chat-input" :disabled="chatBusy"
+                        placeholder="问：这批哪些指标超标？/ CWM 中位数多少？"
+                        @keydown.enter.exact.prevent="sendChat" />
+              <el-button type="primary" size="large" class="chat-send"
+                         :loading="chatBusy" @click="sendChat">发送</el-button>
+            </div>
+            <p class="chat-composer-hint">
+              Enter 发送 · Shift + Enter 换行 · 数字由程序写入，AI 只做定性分析
+            </p>
+          </div>
+        </section>
+
+        <!-- 诊断报告：批次报告 + 单张报告统一管理 -->
+        <section v-show="activeNav === 'report'" class="view view-report">
+          <div class="report-page">
+            <el-card shadow="never" class="report-gen-card">
+              <template #header>
+                <div class="report-gen-head">
+                  <div class="page-title">
+                    <span class="page-title-main">诊断报告</span>
+                    <span class="page-title-sub">DIAGNOSTIC REPORT CENTER</span>
+                  </div>
+                  <el-radio-group v-model="reportTab" size="small" @change="onReportTabChange">
+                    <el-radio-button value="batch">批次报告</el-radio-button>
+                    <el-radio-button value="single">单张报告</el-radio-button>
+                  </el-radio-group>
+                </div>
+              </template>
+
+              <div v-if="reportTab === 'batch'" class="gen-body">
+                <div class="gen-list">
+                  <div class="gen-list-head">
+                    批次管理 <span class="gen-count">（{{ batches.length }} 批）</span>
+                  </div>
+                  <ul v-if="batches.length" class="batch-list gen-scroll">
+                    <li v-for="b in batches" :key="b.id"
+                        :class="['batch-item', 'gen-item', { active: reportBatchId === b.id }]"
+                        @click="selectReportBatch(b)">
+                      <div class="batch-item-info">
+                        <div class="batch-item-name" :title="b.name">{{ b.name }}</div>
+                        <div class="batch-item-meta">
+                          {{ b.created_at }} · {{ b.sample_count }} 样 · 超标 {{ b.failed_samples }}
+                        </div>
+                      </div>
+                      <el-button type="warning" size="small" plain
+                                 :disabled="!b.sample_count"
+                                 @click.stop="openDbBatchReview(b.id, b.name)">复核</el-button>
+                      <el-popconfirm title="确认删除？该批次的样本/指标/报告都会一起删掉，不可恢复"
+                                     confirm-button-text="删除" cancel-button-text="取消"
+                                     confirm-button-type="danger" width="240"
+                                     @confirm="deleteBatch(b.id, b.name)">
+                        <template #reference>
+                          <el-button type="danger" size="small" plain @click.stop>删除</el-button>
+                        </template>
+                      </el-popconfirm>
+                    </li>
+                  </ul>
+                  <div v-else class="empty-hint">尚无入库批次；先在单图检测 / 批量检测里保存样本</div>
+                </div>
+                <div class="gen-action">
+                  <div class="gen-action-title">批次诊断报告</div>
+                  <template v-if="reportBatchInfo">
+                    <div class="gen-kv"><span>批次</span><b>{{ reportBatchInfo.name }}</b></div>
+                    <div class="gen-kv"><span>批次时间</span><b>{{ reportBatchInfo.created_at }}</b></div>
+                    <div class="gen-kv"><span>样本数量</span><b>{{ reportBatchInfo.sample_count }} 个</b></div>
+                    <div class="gen-kv"><span>超标样本</span><b>{{ reportBatchInfo.failed_samples }} 个</b></div>
+                    <el-button type="primary" class="gen-btn" :loading="reportGenLoading"
+                               :disabled="!reportBatchInfo.sample_count"
+                               @click="generateBatchReportFor(reportBatchInfo.id)">
+                      生成诊断报告
+                    </el-button>
+                    <p class="ai-hint">报告关联该批次及其全部检测记录；重复生成会新增一份，旧报告保留。</p>
+                  </template>
+                  <div v-else class="empty-hint">从左侧选择一个批次</div>
+                </div>
+              </div>
+
+              <div v-else class="gen-body">
+                <div class="gen-list">
+                  <div class="gen-list-head">
+                    单图检测记录 <span class="gen-count">（{{ records.length }} 条）</span>
+                    <el-button size="small" plain :loading="recLoading" @click="loadRecords">刷新</el-button>
+                  </div>
+                  <ul v-if="records.length" class="batch-list gen-scroll">
+                    <li v-for="r in records" :key="r.id"
+                        :class="['batch-item', 'gen-item', { active: reportRecordId === r.id }]"
+                        @click="selectSingleRecord(r)">
+                      <el-image v-if="r.has_image" :src="recordImageUrl(r.id)" fit="cover"
+                                class="gen-thumb">
+                        <template #error>
+                          <span class="gen-thumb-fallback">无图</span>
+                        </template>
+                      </el-image>
+                      <span v-else class="gen-thumb gen-thumb-empty">无图</span>
+                      <div class="batch-item-info">
+                        <div class="batch-item-name">记录 #{{ r.id }} · {{ r.article || '未指定型号' }}</div>
+                        <div class="batch-item-meta">
+                          {{ r.created_at }} · 算法 {{ resultText(r.algorithm_result) }}
+                          · 人工 {{ resultText(r.human_result) }}
+                        </div>
+                      </div>
+                    </li>
+                  </ul>
+                  <div v-else class="empty-hint">还没有单图人工确认记录</div>
+                </div>
+                <div class="gen-action">
+                  <div class="gen-action-title">单张诊断报告</div>
+                  <template v-if="reportRecordInfo">
+                    <div class="gen-kv"><span>记录编号</span><b>#{{ reportRecordInfo.id }}</b></div>
+                    <div class="gen-kv"><span>检测时间</span><b>{{ reportRecordInfo.created_at }}</b></div>
+                    <div class="gen-kv"><span>端子型号</span><b>{{ reportRecordInfo.article || '未指定（全局限值）' }}</b></div>
+                    <div class="gen-kv"><span>人工判定</span><b>{{ resultText(reportRecordInfo.human_result) }}</b></div>
+                    <el-button type="primary" class="gen-btn" :loading="reportSingleLoading"
+                               @click="generateSingleReportFor(reportRecordInfo.id)">
+                      生成单张报告
+                    </el-button>
+                    <p class="ai-hint">单张报告只关联这条检测记录，不会归入任何批次。</p>
+                  </template>
+                  <div v-else class="empty-hint">从左侧选择一条单图检测记录</div>
+                </div>
+              </div>
+            </el-card>
+
+            <div class="report-body">
+              <el-card shadow="never" class="report-list-card">
+                <template #header>
+                  <div class="report-list-head">
+                    <span>历史报告</span>
+                    <el-button size="small" plain :loading="reportListLoading" @click="loadReports">刷新</el-button>
+                  </div>
+                </template>
+                <el-radio-group v-model="reportFilter" size="small" class="report-filter">
+                  <el-radio-button value="all">全部 {{ reportCounts.all }}</el-radio-button>
+                  <el-radio-button value="batch">批次 {{ reportCounts.batch }}</el-radio-button>
+                  <el-radio-button value="single">单张 {{ reportCounts.single }}</el-radio-button>
+                </el-radio-group>
+                <ul v-if="filteredReports.length" class="report-list">
+                  <li v-for="r in filteredReports" :key="reportRowKey(r)"
+                      :class="['report-item', { active: reportDetail && reportDetail.kind === r.kind && reportDetail.id === r.id }]"
+                      @click="openReportDetail(r)">
+                    <div class="report-item-top">
+                      <span class="report-item-title" :title="r.title">{{ r.title }}</span>
+                      <el-tag size="small" effect="plain"
+                              :type="r.kind === 'batch' ? 'primary' : 'success'">
+                        {{ r.type_label }}
+                      </el-tag>
+                    </div>
+                    <div class="report-item-meta">
+                      <span>检测 {{ r.detected_at || '—' }}</span>
+                      <span> · 生成 {{ r.generated_at }}</span>
+                    </div>
+                    <div class="report-item-meta">
+                      <span v-if="r.kind === 'batch'">样本 {{ r.sample_count }} 个</span>
+                      <span v-else>型号 {{ r.article || '未指定' }}</span>
+                    </div>
+                    <div class="report-item-foot">
+                      <span class="report-status">● {{ r.status }}</span>
+                      <span>{{ r.llm_used ? 'AI 分析' : '模板生成' }}</span>
+                    </div>
+                  </li>
+                </ul>
+                <el-empty v-else description="暂无历史报告" :image-size="60" />
+              </el-card>
+
+              <el-card shadow="never" class="report-detail-card" v-loading="reportDetailLoading">
+                <template #header>
+                  <div class="report-detail-head">
+                    <span class="report-detail-title">
+                      {{ reportDetail ? reportDetail.title : '报告详情' }}
+                    </span>
+                    <div v-if="reportDetail" class="report-detail-actions">
+                      <el-button size="small" @click="openReportPdf(reportDetail)">下载 PDF</el-button>
+                      <el-button size="small" @click="downloadReportMd">下载 Markdown</el-button>
+                      <el-button size="small" type="warning" plain
+                                 @click="regenerateReport(reportDetail)">重新生成</el-button>
+                      <el-button v-if="reportDetail.kind === 'batch'" size="small" plain
+                                 @click="reviewReportBatch(reportDetail)">复核样本</el-button>
+                      <el-button v-else size="small" plain
+                                 @click="openRecord(reportDetail.record_id)">复核原始记录</el-button>
+                      <el-popconfirm title="确认删除这份报告？不会影响批次与样本数据"
+                                     confirm-button-text="删除" cancel-button-text="取消"
+                                     confirm-button-type="danger" width="240"
+                                     @confirm="removeReport(reportDetail)">
+                        <template #reference>
+                          <el-button size="small" type="danger" plain>删除</el-button>
+                        </template>
+                      </el-popconfirm>
+                    </div>
+                  </div>
+                </template>
+                <template v-if="reportDetail">
+                  <div v-if="reportDetail.kind === 'single' && reportDetail.record
+                              && reportDetail.record.has_image"
+                       class="report-record-strip">
+                    <el-image :src="recordImageUrl(reportDetail.record_id)" fit="contain"
+                              class="report-record-img" preview-teleported
+                              :preview-src-list="[recordImageUrl(reportDetail.record_id)]" />
+                    <div class="report-record-meta">
+                      <span>记录 #{{ reportDetail.record_id }}</span>
+                      <span>检测时间 {{ reportDetail.record.created_at }}</span>
+                      <span>端子型号 {{ reportDetail.record.article || '未指定' }}</span>
+                    </div>
+                  </div>
+                  <div class="report-md md-body" v-html="mdToHtml(reportDetail.markdown)"></div>
+                </template>
+                <el-empty v-else description="从左侧选择一份报告查看详情" :image-size="80" />
+              </el-card>
+            </div>
+          </div>
         </section>
 
         <!-- 检测追溯 -->
@@ -1650,8 +2094,8 @@ function reviewTagType(status) {
       </main>
     </div>
 
-    <!-- 底部结果条 -->
-    <footer class="result-bar">
+    <!-- 底部结果条（问答页/报告页占满整屏，不显示） -->
+    <footer v-if="activeNav !== 'chat' && activeNav !== 'report'" class="result-bar">
       <div class="rb-label">检测结果</div>
       <div class="rb-cell" v-for="n in ['Ch', 'Cw', 'αw', 'La', 'Bt']" :key="n">
         <span class="rb-name">{{ n }}</span>
@@ -1784,14 +2228,19 @@ function reviewTagType(status) {
         <el-button @click="downloadReport">下载 Markdown</el-button>
         <el-button @click="reportDialog = false">关闭</el-button>
       </template>
-      <iframe v-if="reportBatchId" class="report-pdf"
-              :src="'/api/report/' + reportBatchId + '/pdf'"></iframe>
+      <iframe v-if="reportPreviewBatchId" class="report-pdf"
+              :src="'/api/report/' + reportPreviewBatchId + '/pdf'"></iframe>
     </el-dialog>
   </div>
 </template>
 
+<style>
+/* 整屏页面（AI 问答 / 诊断报告）按 100vh 布局，先把浏览器默认外边距清掉 */
+html, body, #app { margin: 0; padding: 0; height: 100%; }
+</style>
+
 <style scoped>
-.page { padding: 14px 20px; background: #eef1f5; min-height: 100vh; }
+.page { padding: 14px 20px; background: #eef1f5; min-height: 100vh; box-sizing: border-box; }
 
 /* ---- 顶栏：深蓝仪器面板 + 状态灯 ---- */
 .topbar {
@@ -1836,6 +2285,23 @@ function reviewTagType(status) {
 .nav-item.active { background: #e8f0fe; color: #1d63e0; border-left-color: #1d63e0; font-weight: 600; }
 .content { flex: 1; min-width: 0; }
 .view { min-height: 480px; }
+
+/* ---- 整屏页（AI 问答 / 诊断报告）：页面占满可用宽高，禁止横向滚动 ---- */
+.page-fill {
+  height: 100vh; display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.page-fill .topbar { flex: 0 0 auto; }
+.page-fill .layout { flex: 1; min-height: 0; align-items: stretch; }
+.page-fill .sidebar { position: static; overflow-y: auto; }
+.page-fill .content { min-height: 0; display: flex; flex-direction: column; }
+.page-fill .view { flex: 1; min-height: 0; }
+.page-fill .view-chat, .page-fill .view-report {
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.page-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.page-title-main { font-size: 18px; font-weight: 700; color: #12294d; }
+.page-title-sub { font-size: 11px; color: #9aa4b2; letter-spacing: 0.12em; }
 .stats-title { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
 .stats-title-main { font-size: 18px; font-weight: 700; color: #12294d; }
 .stats-title-sub { font-size: 11px; color: #9aa4b2; letter-spacing: 0.12em; }
@@ -1910,14 +2376,22 @@ function reviewTagType(status) {
 .rb-val.rb-ng { color: #e53935; }
 .rb-status { background: #f7f9fc; }
 
-/* ---- 数据管理：规格书卡片列表 / AI 面板高度 ---- */
+/* ---- 数据管理：规格书卡片 / 规格限值表 ---- */
 .rc-list { list-style: none; padding: 0; margin: 12px 0 0; }
 .rc-item {
   display: flex; justify-content: space-between; align-items: center;
   padding: 8px 4px; border-bottom: 1px solid #eef1f5;
 }
+.rc-selectable { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+.rc-selectable:hover { background: #f2f6fc; }
+.rc-selectable.active { background: #e8f0fe; }
 .rc-name { font-size: 13px; color: #303133; }
-.data-ai-card .ai-panel { height: 540px; }
+.limits-head { display: flex; align-items: baseline; gap: 8px; }
+.limits-article {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 10px; color: #16233a; font-size: 14px;
+}
+.limits-table { width: 100%; margin-bottom: 10px; }
 .edit-wrap { position: relative; line-height: 0; overflow: hidden; }
 .edit-zoom { position: relative; width: 100%; transform-origin: 0 0; }
 .edit-img { width: 100%; display: block; }
@@ -2002,26 +2476,184 @@ function reviewTagType(status) {
 .batch-select, .batch-name-input { width: 100%; margin-bottom: 8px; }
 .save-btn { width: 100%; }
 
-/* ---- AI 抽屉 ---- */
-.ai-panel { display: flex; flex-direction: column; height: 100%; }
-.ai-label { font-size: 12px; color: #8b93a7; margin-bottom: 6px; }
-.report-btn { width: 100%; margin-top: 8px; }
-.chat-area {
-  flex: 1; overflow-y: auto; padding: 8px 0;
-  display: flex; flex-direction: column; gap: 10px;
+/* ---- 通用提示文字 ---- */
+.ai-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
+
+/* ---- AI 智能问答页 ---- */
+.chat-page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.chat-head-card { flex: 0 0 auto; }
+.chat-head-card :deep(.el-card__body) { padding: 14px 18px; }
+.chat-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+.chat-head-left { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chat-status { display: flex; align-items: center; gap: 8px; }
+.chat-batch-box { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; min-width: 320px; }
+.chat-batch-select { width: 320px; }
+.chat-batch-meta { font-size: 12px; color: #8b93a7; text-align: right; }
+
+/* 聊天记录：独立纵向滚动，只此一层滚动条 */
+.chat-stream {
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  background: #fff; border: 1px solid #d9e0ea; border-radius: 8px;
+  padding: 18px 22px; display: flex; flex-direction: column; gap: 14px;
 }
-.chat-msg { display: flex; }
+.chat-empty {
+  margin: auto; max-width: 640px; text-align: center;
+  display: flex; flex-direction: column; gap: 10px; align-items: center;
+}
+.chat-empty-title { font-size: 17px; font-weight: 600; color: #12294d; }
+.chat-empty-sub { font-size: 13px; color: #8b93a7; line-height: 1.7; }
+.chat-suggest { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 6px; }
+.chat-chip {
+  border: 1px solid #cfe0f8; background: #e8f0fe; color: #1d63e0;
+  border-radius: 16px; padding: 6px 14px; font-size: 12px; cursor: pointer;
+}
+.chat-chip:hover { background: #dbe8fd; }
+.chat-msg { display: flex; gap: 10px; align-items: flex-start; }
 .chat-msg.user { justify-content: flex-end; }
 .chat-msg.assistant { justify-content: flex-start; }
-.chat-bubble {
-  max-width: 85%; padding: 8px 12px; border-radius: 10px;
-  font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+.chat-avatar {
+  flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.5px;
+  background: #12294d; color: #fff;
 }
-.chat-msg.user .chat-bubble { background: #409eff; color: #fff; }
-.chat-msg.assistant .chat-bubble { background: #f0f2f5; color: #303133; }
-.chat-input-row { display: flex; gap: 8px; margin-top: 12px; }
-.ai-hint { color: #8b93a7; font-size: 12px; margin: 8px 0 0; }
-.batch-count { color: #8b93a7; font-weight: normal; margin-left: 4px; }
+.chat-avatar.user { background: #1d63e0; }
+.chat-bubble {
+  max-width: min(920px, 82%); padding: 10px 14px; border-radius: 10px;
+  font-size: 13px; line-height: 1.75; word-break: break-word;
+}
+.chat-msg.assistant .chat-bubble {
+  background: #f4f6fa; color: #303133; border: 1px solid #e4e9f2;
+}
+.chat-msg.user .chat-bubble {
+  background: #409eff; color: #fff; white-space: pre-wrap; max-width: 70%;
+}
+.chat-thinking { color: #8b93a7; }
+
+/* 输入区固定在底部，不随聊天记录滚动 */
+.chat-composer { flex-shrink: 0; display: flex; gap: 10px; align-items: stretch; }
+.chat-input { flex: 1; min-width: 0; }
+.chat-input :deep(.el-textarea__inner) { font-size: 14px; line-height: 1.6; }
+.chat-send { flex: 0 0 100px; height: auto; }
+.chat-composer-hint { flex-shrink: 0; font-size: 12px; color: #8b93a7; margin: 0; }
+
+/* ---- Markdown 正文（问答回答 / 报告详情） ---- */
+.md-body { font-size: 13px; line-height: 1.8; color: #303133; }
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+  margin: 14px 0 8px; color: #12294d; line-height: 1.5; font-weight: 700;
+}
+.md-body h1 { font-size: 19px; }
+.md-body h2 { font-size: 16px; }
+.md-body h3 { font-size: 14px; }
+.md-body h4 { font-size: 13px; }
+.md-body p { margin: 6px 0; }
+.md-body ul, .md-body ol { margin: 6px 0; padding-left: 22px; }
+.md-body li { margin: 2px 0; }
+.md-body blockquote {
+  margin: 8px 0; padding: 6px 12px; border-left: 3px solid #a9c3ea;
+  background: #f7f9fc; color: #42526b;
+}
+.md-body code {
+  background: #eef2f8; border-radius: 4px; padding: 1px 5px;
+  font-family: Consolas, monospace; font-size: 12px;
+}
+.md-body .md-pre {
+  background: #0e1f3d; color: #e8ecf4; border-radius: 6px;
+  padding: 10px 12px; overflow-x: auto; margin: 8px 0;
+}
+.md-body .md-pre code { background: transparent; color: inherit; padding: 0; }
+.md-body hr { border: none; border-top: 1px solid #e4e9f2; margin: 12px 0; }
+.md-table-wrap { overflow-x: auto; margin: 8px 0; }
+.md-body table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.md-body th, .md-body td { border: 1px solid #dfe5ee; padding: 6px 8px; text-align: left; }
+.md-body th { background: #f2f5f9; color: #12294d; font-weight: 600; }
+
+/* ---- 诊断报告页 ---- */
+.report-page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.report-gen-card { flex: 0 0 auto; }
+.report-gen-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.gen-body { display: flex; gap: 16px; align-items: stretch; }
+.gen-list { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.gen-list-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; color: #8b93a7; margin-bottom: 6px;
+}
+.gen-count { color: #8b93a7; }
+.gen-scroll { max-height: 168px; overflow-y: auto; margin-top: 0; }
+.gen-item { cursor: pointer; padding: 8px 10px; border-radius: 6px; }
+.gen-item:hover { background: #f2f6fc; }
+.gen-item.active { background: #e8f0fe; }
+.gen-action {
+  flex: 0 0 280px; border-left: 1px solid #eef1f5; padding-left: 16px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.gen-action-title { font-size: 13px; font-weight: 600; color: #12294d; margin-bottom: 2px; }
+.gen-kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: #8b93a7; }
+.gen-kv b { color: #303133; font-weight: 600; text-align: right; word-break: break-all; }
+.gen-btn { margin-top: 8px; width: 100%; }
+.gen-thumb { width: 54px; height: 40px; border-radius: 4px; flex: 0 0 54px; margin-right: 8px; }
+.gen-thumb-empty {
+  display: flex; align-items: center; justify-content: center;
+  background: #f2f5f9; color: #c0c4cc; font-size: 11px;
+}
+.gen-thumb-fallback {
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%; background: #f2f5f9; color: #c0c4cc; font-size: 11px;
+}
+.report-body { flex: 1; min-height: 0; display: flex; gap: 12px; }
+.report-list-card { flex: 0 0 360px; min-width: 0; display: flex; flex-direction: column; }
+.report-list-card :deep(.el-card__body) {
+  flex: 1; min-height: 0; overflow-y: auto; padding-top: 10px;
+}
+.report-list-head { display: flex; align-items: center; justify-content: space-between; }
+.report-filter { margin-bottom: 8px; }
+.report-list {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.report-item {
+  border: 1px solid #e4e9f2; border-radius: 8px; padding: 9px 11px;
+  cursor: pointer; background: #fff;
+}
+.report-item:hover { border-color: #a9c3ea; background: #f7faff; }
+.report-item.active { border-color: #1d63e0; background: #eef4fe; }
+.report-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.report-item-title {
+  font-size: 13px; color: #16233a; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.report-item-meta { font-size: 11px; color: #8b93a7; margin-top: 4px; }
+.report-item-foot { display: flex; gap: 12px; font-size: 11px; color: #8b93a7; margin-top: 4px; }
+.report-status { color: #23a55a; }
+.report-detail-card { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.report-detail-card :deep(.el-card__body) {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 18px 24px;
+}
+.report-detail-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+}
+.report-detail-title {
+  font-size: 14px; font-weight: 600; color: #12294d;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46%;
+}
+.report-detail-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.report-md { max-width: 100%; }
+.report-record-strip {
+  display: flex; gap: 14px; align-items: flex-start;
+  margin-bottom: 14px; padding-bottom: 12px;
+  border-bottom: 1px dashed #e4e9f2;
+}
+.report-record-img {
+  width: 220px; max-height: 160px; border-radius: 6px;
+  border: 1px solid #e4e9f2; background: #fafbfd;
+}
+.report-record-meta {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 12px; color: #8b93a7;
+}
 .empty-hint { color: #8b93a7; font-size: 12px; padding: 8px 0; }
 .batch-list {
   list-style: none; padding: 0; margin: 8px 0 0;

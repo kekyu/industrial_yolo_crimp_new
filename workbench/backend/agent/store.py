@@ -456,6 +456,98 @@ class Store:
                 " llm_reason, guard_ok, guard_checked FROM reports"
                 " WHERE batch_id=? ORDER BY id DESC", (batch_id,))]
 
+    def list_report_summaries(self, limit=200):
+        """全部批次报告的清单（带批次名/样本数），诊断报告页用。
+
+        只取清单需要的列，正文与结构化产物按 id 再查，避免一次拉回大字段。
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT r.id, r.batch_id, r.created_at, r.llm_used, r.guard_ok,"
+                " r.guard_checked, b.name AS batch_name,"
+                " b.created_at AS batch_created_at, b.article AS article,"
+                " (SELECT COUNT(*) FROM samples s WHERE s.batch_id = b.id)"
+                " AS sample_count"
+                " FROM reports r JOIN batches b ON b.id = r.batch_id"
+                " ORDER BY r.id DESC LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
+
+    def delete_report(self, report_id):
+        """删一份批次报告（只删报告，不碰批次/样本）。返回受影响行数。"""
+        with self._lock:
+            cursor = self.conn.execute("DELETE FROM reports WHERE id=?",
+                                       (report_id,))
+            self.conn.commit()
+            return cursor.rowcount
+
+    # ---------- 单图诊断报告 ----------
+
+    def insert_single_report(self, record_id, markdown, artifact_json,
+                             created_at=None, llm_used=False, llm_model="",
+                             llm_reason="", guard_ok=False, guard_checked=0):
+        with self._lock:
+            cursor = self.conn.execute(
+                "INSERT INTO single_reports (record_id, created_at, markdown,"
+                " artifact_json, llm_used, llm_model, llm_reason, guard_ok,"
+                " guard_checked) VALUES (?,?,?,?,?,?,?,?,?)",
+                (record_id, created_at or _now(), markdown, artifact_json,
+                 1 if llm_used else 0, llm_model, llm_reason,
+                 1 if guard_ok else 0, guard_checked))
+            self.conn.commit()
+        return cursor.lastrowid
+
+    def get_single_report(self, report_id):
+        with self._lock:
+            report = _row(self.conn.execute(
+                "SELECT * FROM single_reports WHERE id=?",
+                (report_id,)).fetchone())
+        if report is not None:
+            report["llm_used"] = bool(report["llm_used"])
+            report["guard_ok"] = bool(report["guard_ok"])
+        return report
+
+    def latest_single_report(self, record_id):
+        with self._lock:
+            report = _row(self.conn.execute(
+                "SELECT * FROM single_reports WHERE record_id=?"
+                " ORDER BY id DESC LIMIT 1", (record_id,)).fetchone())
+        if report is not None:
+            report["llm_used"] = bool(report["llm_used"])
+            report["guard_ok"] = bool(report["guard_ok"])
+        return report
+
+    def list_single_report_summaries(self, limit=200):
+        """全部单图报告的清单（带记录时间/型号/人工判定）。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT sr.id, sr.record_id, sr.created_at, sr.llm_used,"
+                " sr.guard_ok, sr.guard_checked,"
+                " dr.created_at AS record_created_at, dr.article AS article,"
+                " dr.algorithm_result, dr.human_result"
+                " FROM single_reports sr"
+                " JOIN detection_records dr ON dr.id = sr.record_id"
+                " ORDER BY sr.id DESC LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
+
+    def delete_single_report(self, report_id):
+        with self._lock:
+            cursor = self.conn.execute("DELETE FROM single_reports WHERE id=?",
+                                       (report_id,))
+            self.conn.commit()
+            return cursor.rowcount
+
+    def batch_failed_counts(self):
+        """每批有多少个样本存在不合格指标：{batch_id: 数量}。
+
+        报告页/问答页的批次摘要用；按样本去重，一个样本多个超标项只算一个。
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT s.batch_id AS batch_id, COUNT(DISTINCT s.id) AS n"
+                " FROM samples s JOIN metrics m ON m.sample_id = s.id"
+                " WHERE m.pass = ? GROUP BY s.batch_id", ("fail",))
+            return {row["batch_id"]: row["n"] for row in rows}
+
     # ---------- 检测记录（人工确认闭环） ----------
 
     @property

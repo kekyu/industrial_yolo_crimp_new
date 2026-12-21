@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from workbench.backend import engine
 from workbench.backend.ai import (ai_config, ai_report, evidence, judgment,
                                   llm, metrics, report_pdf, rulecard,
-                                  second_opinion)
+                                  second_opinion, single_report)
 from workbench.backend.agent import (answer, assistant, ingest, regression,
                                      store, tools, trace)
 
@@ -700,8 +700,24 @@ def _rulecard_http_status(reason):
 
 @app.get('/api/rulecards')
 def list_rulecards():
-    """已有 Rule Card 清单：[{article, card_path, limits_ready}]。"""
-    return {'cards': rulecard.list_cards()}
+    """已有 Rule Card 清单：[{article, card_path, limits_ready, limits, unit}]。
+
+    limits / unit / base_thickness_mm 是规格限值管理页要展示的内容，
+    按型号现读限值文件；读不出来就返回空，不影响卡片列表本身。
+    """
+    cards = rulecard.list_cards()
+    for card in cards:
+        path = rulecard.limits_file_for(card['article'])
+        limits = None
+        if path:
+            try:
+                limits = metrics.load_limits(path)
+            except Exception:
+                log.exception('读取型号限值失败: %s', path)
+        card['limits'] = (limits or {}).get('default') or {}
+        card['unit'] = (limits or {}).get('unit') or ''
+        card['base_thickness_mm'] = (limits or {}).get('base_thickness_mm')
+    return {'cards': cards}
 
 
 @app.post('/api/rulecard')
@@ -1229,14 +1245,16 @@ def detection_record_image(record_id: int):
 
 @app.get('/api/batches')
 def list_batches():
-    """列出所有批次（带样本数）。"""
+    """列出所有批次（带样本数与存在不合格指标的样本数）。"""
     db = _store()
     counts = db.sample_counts()
+    failed = db.batch_failed_counts()
     rows = []
     for b in db.list_batches():
         rows.append({'id': b['id'], 'name': b['name'], 'created_at': b['created_at'],
                      'unit': b['unit'], 'article': b.get('article') or '',
-                     'sample_count': counts.get(b['id'], 0)})
+                     'sample_count': counts.get(b['id'], 0),
+                     'failed_samples': failed.get(b['id'], 0)})
     return {'batches': rows}
 
 
@@ -1419,6 +1437,214 @@ def get_report_pdf(batch_id: int):
         raise HTTPException(404, '该批次还没有诊断报告')
     return FileResponse(path, media_type='application/pdf',
                         filename='crimp_report_%d.pdf' % batch_id,
+                        content_disposition_type='inline')
+
+
+# ---------- 诊断报告页：批次报告 + 单图报告统一清单 ----------
+# 两类报告分表存放（reports / single_reports），在这里合并成一份清单下发；
+# 这样单图报告不会因为"没有批次"被塞进某个批次，历史批次报告也不会被覆盖。
+
+
+def _batch_report_summary(row):
+    return {'id': row['id'], 'kind': 'batch', 'type_label': '批次报告',
+            'title': row.get('batch_name') or ('批次 %s' % row['batch_id']),
+            'batch_id': row['batch_id'], 'record_id': None,
+            'article': row.get('article') or '',
+            'generated_at': row.get('created_at') or '',
+            'detected_at': row.get('batch_created_at') or '',
+            'sample_count': int(row.get('sample_count') or 0),
+            'llm_used': bool(row.get('llm_used')),
+            'guard_ok': bool(row.get('guard_ok')),
+            'status': '已生成'}
+
+
+def _single_report_summary(row):
+    return {'id': row['id'], 'kind': 'single', 'type_label': '单张报告',
+            'title': '单图记录 #%d' % row['record_id'],
+            'batch_id': None, 'record_id': row['record_id'],
+            'article': row.get('article') or '',
+            'generated_at': row.get('created_at') or '',
+            'detected_at': row.get('record_created_at') or '',
+            'sample_count': None, 'status': '已生成',
+            'algorithm_result': row.get('algorithm_result') or '',
+            'human_result': row.get('human_result') or '',
+            'llm_used': bool(row.get('llm_used')),
+            'guard_ok': bool(row.get('guard_ok'))}
+
+
+@app.get('/api/reports')
+def list_all_reports(limit: int = 200):
+    """诊断报告页的统一清单：批次报告 + 单图报告，按生成时间倒序。"""
+    limit = max(1, min(limit, 500))
+    db = _store()
+    batch_rows = [_batch_report_summary(r)
+                  for r in db.list_report_summaries(limit)]
+    single_rows = [_single_report_summary(r)
+                   for r in db.list_single_report_summaries(limit)]
+    counts = {'all': len(batch_rows) + len(single_rows),
+              'batch': len(batch_rows), 'single': len(single_rows)}
+    rows = sorted(batch_rows + single_rows,
+                  key=lambda r: (r['generated_at'], r['kind'], r['id']),
+                  reverse=True)[:limit]
+    return {'reports': rows, 'counts': counts}
+
+
+def _batch_report_payload(db, report):
+    batch = db.get_batch(report['batch_id']) or {}
+    name = batch.get('name') or ('批次 %s' % report['batch_id'])
+    return {'kind': 'batch', 'id': report['id'], 'type_label': '批次报告',
+            'title': name, 'markdown': report.get('markdown') or '',
+            'created_at': report.get('created_at') or '',
+            'llm_used': bool(report.get('llm_used')),
+            'llm_model': report.get('llm_model') or '',
+            'guard_ok': bool(report.get('guard_ok')),
+            'batch': {'id': batch.get('id'), 'name': name,
+                      'created_at': batch.get('created_at') or '',
+                      'article': batch.get('article') or ''},
+            'batch_id': report['batch_id'], 'record_id': None,
+            'sample_count': len(db.list_samples(report['batch_id'])),
+            'detected_at': batch.get('created_at') or ''}
+
+
+def _single_report_payload(db, report):
+    rec = db.get_detection_record(report['record_id']) or {}
+    return {'kind': 'single', 'id': report['id'], 'type_label': '单张报告',
+            'title': '单图记录 #%d' % report['record_id'],
+            'markdown': report.get('markdown') or '',
+            'created_at': report.get('created_at') or '',
+            'llm_used': bool(report.get('llm_used')),
+            'llm_model': report.get('llm_model') or '',
+            'guard_ok': bool(report.get('guard_ok')),
+            'record': {'id': rec.get('id'),
+                       'created_at': rec.get('created_at') or '',
+                       'article': rec.get('article') or '',
+                       'human_result': rec.get('human_result') or '',
+                       'algorithm_result': rec.get('algorithm_result') or '',
+                       'has_image': bool(rec.get('image_path'))},
+            'batch_id': None, 'record_id': report['record_id'],
+            'sample_count': None,
+            'detected_at': rec.get('created_at') or ''}
+
+
+@app.get('/api/reports/{kind}/{report_id}')
+def report_detail(kind: str, report_id: int):
+    """一份历史报告的详情（正文 + 关联对象）。kind 只接受 batch / single。"""
+    db = _store()
+    if kind == 'batch':
+        report = db.get_report(report_id)
+        if report is None:
+            raise HTTPException(404, f'批次报告 {report_id} 不存在')
+        return _batch_report_payload(db, report)
+    if kind == 'single':
+        report = db.get_single_report(report_id)
+        if report is None:
+            raise HTTPException(404, f'单图报告 {report_id} 不存在')
+        return _single_report_payload(db, report)
+    raise HTTPException(400, 'kind 只支持 batch / single')
+
+
+@app.post('/api/reports/single')
+def create_single_report(payload: dict = Body(...)):
+    """按一条单图检测记录生成诊断报告。
+
+    body: {record_id, use_llm?: true}
+    报告只关联这条 detection_records 记录，不写进任何批次。
+    """
+    record_id = payload.get('record_id')
+    if record_id is None:
+        raise HTTPException(400, '缺少 record_id')
+    use_llm = bool(payload.get('use_llm', True))
+    db = _store()
+    rec = db.get_detection_record(int(record_id))
+    if rec is None:
+        raise HTTPException(404, f'检测记录 {record_id} 不存在')
+    try:
+        measures = json.loads(rec.get('measures_json') or '[]')
+    except (ValueError, TypeError):
+        measures = []
+    if not isinstance(measures, list) or not measures:
+        raise HTTPException(400, '该检测记录没有测量数据，无法生成报告')
+    record_view = {
+        'id': rec['id'],
+        'created_at': rec.get('created_at') or '',
+        'article': rec.get('article') or '',
+        'image_name': Path(rec.get('image_path') or '').name,
+        'human_result': rec.get('human_result') or '',
+        'algorithm_result': rec.get('algorithm_result') or '',
+    }
+    try:
+        result = single_report.run(record_view, measures, use_llm=use_llm)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception:
+        log.exception('生成单图报告失败 record=%s', record_id)
+        raise HTTPException(500, '生成单图报告失败, 请查看后端窗口日志')
+    artifact = result['artifact']
+    artifact_json = json.dumps(
+        {key: value for key, value in artifact.items()
+         if key not in ('markdown', 'segments')}, ensure_ascii=False)
+    report_id = db.insert_single_report(
+        record_id=int(record_id),
+        markdown=result['markdown'], artifact_json=artifact_json,
+        created_at=artifact['generated_at'],
+        llm_used=artifact['llm']['used'],
+        llm_model=artifact['llm'].get('model') or '',
+        llm_reason=artifact['llm'].get('reason') or '',
+        guard_ok=artifact['guard']['ok'],
+        guard_checked=int(artifact['guard'].get('checked') or 0))
+    log.info('单图诊断报告入库: report=%s record=%s', report_id, record_id)
+    return {'report_id': report_id, 'kind': 'single',
+            'record_id': int(record_id),
+            'markdown': result['markdown'],
+            'llm_used': artifact['llm']['used'],
+            'guard_ok': artifact['guard']['ok']}
+
+
+@app.delete('/api/reports/batch/{report_id}')
+def delete_batch_report(report_id: int):
+    """删一份批次报告（只删报告，不动批次与样本）。"""
+    if _store().delete_report(report_id) == 0:
+        raise HTTPException(404, f'批次报告 {report_id} 不存在')
+    return {'deleted': report_id, 'kind': 'batch'}
+
+
+@app.delete('/api/reports/single/{report_id}')
+def delete_single_report(report_id: int):
+    """删一份单图报告（只删报告，不动检测记录与原图）。"""
+    if _store().delete_single_report(report_id) == 0:
+        raise HTTPException(404, f'单图报告 {report_id} 不存在')
+    return {'deleted': report_id, 'kind': 'single'}
+
+
+@app.get('/api/reports/batch/{report_id}/pdf')
+def batch_report_pdf(report_id: int):
+    """按报告 id 导出批次报告 PDF（历史报告清单里点哪份出哪份）。"""
+    try:
+        path = report_pdf.build_from_report_id(_store(), report_id,
+                                               ai_config.DATA_DIR)
+    except Exception:
+        log.exception('生成批次报告 PDF 失败 report=%s', report_id)
+        raise HTTPException(500, '生成报告 PDF 失败, 请查看后端窗口日志')
+    if path is None:
+        raise HTTPException(404, f'批次报告 {report_id} 不存在')
+    return FileResponse(path, media_type='application/pdf',
+                        filename='crimp_report_batch_%d.pdf' % report_id,
+                        content_disposition_type='inline')
+
+
+@app.get('/api/reports/single/{report_id}/pdf')
+def single_report_pdf(report_id: int):
+    """按报告 id 导出单图报告 PDF。"""
+    try:
+        path = report_pdf.build_single_from_report(_store(), report_id,
+                                                   ai_config.DATA_DIR)
+    except Exception:
+        log.exception('生成单图报告 PDF 失败 report=%s', report_id)
+        raise HTTPException(500, '生成单图报告 PDF 失败, 请查看后端窗口日志')
+    if path is None:
+        raise HTTPException(404, f'单图报告 {report_id} 不存在')
+    return FileResponse(path, media_type='application/pdf',
+                        filename='crimp_report_single_%d.pdf' % report_id,
                         content_disposition_type='inline')
 
 
