@@ -121,27 +121,34 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 
 实测环境：VMware 虚拟机，Ubuntu 22.04，Python 3.12.16，Node 20.20.2，Git 2.34.1。命令为 Linux 版，Windows 命令见第 3 节路线 A。
 
+### 6.1 优化后实测（2026-12-22）
+
 | 项 | 内容 |
 |---|---|
-| 测试人 | 本人 |
-| 机器 | VMware 虚拟机（Ubuntu 22.04，2 核 / 4 GB 内存 / 40 GB 磁盘） |
-| 是否首次 | 从未安装过本项目 |
-| 测试日期 | 2026-11-01 |
-| 总耗时 | 约 16 分 14 秒（第 2–5 步合计，不含启动与首次打开页面） |
+| 机器 | VMware 虚拟机（Ubuntu 22.04.5，2 核 / 4 GB 内存 / 40 GB 磁盘） |
+| 是否首次 | 全新虚拟机，未装过本项目 |
+| 测试日期 | 2026-12-22 |
+| 总耗时 | **2 分 34 秒**（第 2–5 步合计，不含启动与首次打开页面） |
 
-| 步骤 | 命令 | 实测耗时 | 备注（卡在哪） |
+| 步骤 | 命令 | 实测耗时 | 备注 |
 |---|---|---|---|
-| 1. 装环境 | `sudo apt install -y git python3-venv build-essential`；Python 3.12 由 deadsnakes PPA 安装 | 未单独计时 | Ubuntu 22.04 自带 3.10，用不了本项目依赖，须另装 3.12；本机 `fc-list :lang=zh` 已有 Noto CJK，故未额外装字体 |
-| 2. 拉代码 | `git clone https://github.com/kekyu/industrial_yolo_crimp.git` | 62 秒 | 未使用镜像 |
-| 3. 建虚拟环境 | `python3.12 -m venv .venv` | 54 秒 | Ubuntu 默认不带 `python3-venv`，缺了会报 `ensurepip is not available` |
-| 4. 装后端依赖 | `pip install -r requirements.txt` | 720 秒 | 主要耗时：会下载 `nvidia-cublas-cu12`（227 MB）、`nvidia-cudnn-cu12`（365 MB）等 CUDA 包，而本项目推理走 ONNX Runtime CPU，用不到这些 |
-| 5. 前端安装与构建 | `cd workbench/frontend && npm install && npm run build` | 94 秒 + 44 秒 | 漏掉构建则首页白屏 |
-| 6. 启动 | `python -m uvicorn workbench.backend.app:app --port 8765` | 未单独计时 | 首次启动报 `Form data requires "python-multipart"`，已在 requirements.txt 补上该依赖 |
-| 7. 打开页面 | 浏览器访问 `http://127.0.0.1:8765` | 未单独计时 | 首页正常渲染 |
+| 2. 拉代码 | `git clone git@github.com:kekyu/industrial_yolo_crimp.git` | 117 秒 | 91.28 MiB，834 KiB/s；SSH 22 端口不通，走 `ssh.github.com:443` + 本机代理 |
+| 3. 建虚拟环境 | `python3.12 -m venv .venv` | 1 秒 | — |
+| 4. 装后端依赖 | `pip install --no-index --find-links ~/wheels -r requirements.txt` | 22 秒 | 62 个离线 wheel（418 MB），torch 为 `2.16.0+cpu`，不含任何 `nvidia-*` 包 |
+| 5. 前端安装与构建 | `cd workbench/frontend && npm install --registry=https://registry.npmmirror.com && npm run build` | 5 秒 + 8 秒 | npm 走国内镜像；vite 构建 2198 个模块 |
+| 6. 启动 / 7. 打开页面 | `python -m uvicorn workbench.backend.app:app --port 8765` | 未单独计时 | 启动日志 `Application startup complete.`，首屏 `SYSTEM ONLINE` 与 `YOLO SEG` 均为绿 |
 
-> 时间说明：第 4 步使用清华 PyPI 镜像（`https://pypi.tuna.tsinghua.edu.cn`），未使用镜像时 CUDA 大包下载会显著更慢。
+> 与 2026-11-01 的首次记录相比，流程与命令未变，只改了依赖来源：离线 wheel 里预置 CPU 版 torch，不再下载约 600 MB 的 CUDA 包，第 4 步从 720 秒降到 22 秒。
 
-> 本次总耗时超过 10 分钟，原因是 Linux 下 `pip` 拉取了约 600 MB 的 CUDA 依赖，而这些包对本项目的 CPU 推理无用。改用 CPU-only 索引（`--index-url https://download.pytorch.org/whl/cpu` 或预下载 wheel）可明显缩短，此处按首次安装的真实情况记录，未做优化。
+### 6.2 优化前对照（2026-11-01，联网直装）
+
+| 项 | 内容 |
+|---|---|
+| 测试日期 | 2026-11-01 |
+| 总耗时 | 16 分 14 秒（第 2–5 步合计） |
+| 耗时构成 | clone 62 秒、venv 54 秒、`pip install -r requirements.txt` 720 秒（其中约 600 秒是 `nvidia-cublas-cu12` 227 MB 与 `nvidia-cudnn-cu12` 365 MB）、前端 94 秒 + 44 秒 |
+
+> 该次超过 10 分钟的原因已定位为 CUDA 依赖，优化后的实测数据见 6.1。
 
 ## 7. 验收清单（跑起来该看到什么）
 

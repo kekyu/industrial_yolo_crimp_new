@@ -50,3 +50,12 @@ eval_miou_display.py
 regression_runs/
 traces/
 pred_download/val/
+
+# 个人求职材料（简历 / 职业探索 PPT，只留本地，不入库）
+梁可-简历.md
+梁可-简历.docx
+职业探索-AI应用开发工程师.pptx
+职业探索_AI应用开发工程师_重新设计版_加评论截图.pptx
+
+# 离线安装用 wheel 缓存（仅随提交包提供，不入库）
+wheels/
