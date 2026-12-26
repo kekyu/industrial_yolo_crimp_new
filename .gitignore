@@ -21,8 +21,9 @@ workbench/backend/ai/local.env
 workbench/data/
 
 # 产线数据图（含真实料号，只留本地，绝不入库）
-pred_download/new/pred_vis/
-pred_download/new/labelme/
+pred_download/
+crimp_measure/data/labelme/
+crimp_measure/data/labels/
 val核对图/
 measure_output/measure_vis/
 new_images/
