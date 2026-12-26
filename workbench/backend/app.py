@@ -864,6 +864,10 @@ def batch_sample_detail(batch_id: str, sample_name: str):
         'structured_judgment': structured,
         'evidence': (stub or {}).get('evidence'),
         'article': article,
+        # 复核页调出后若再"保存到批次", 前端要把原图路径与指纹带回来,
+        # 否则新批次里的样本没有原图, 报告 PDF 的试样图片只能是占位框
+        'image_path': file_path,
+        'image_hash': target.get('image_hash') or '',
     }
 
 
@@ -1032,6 +1036,7 @@ def db_batch_sample_detail(batch_id: int, sample_name: str):
         'outer': outer, 'inner': inner,
         'measures': measures, 'status': status,
         'file_path': image_path,
+        'image_hash': sample.get('image_hash') or '',
         'structured_judgment': structured,
         'evidence': (stub or {}).get('evidence'),
         'calibration': sample.get('calibration'),
@@ -1078,6 +1083,13 @@ def ingest_sample(payload: dict = Body(...)):
     # 图片指纹：随 analyze/remeasure 响应下发, 保存时原样回传,
     # 以后同一张图再上传就按它找到这次编辑的轮廓复用
     sample['image_hash'] = str(payload.get('image_hash') or '')
+
+    # 兜底: 前端没带 file_path 但带了图片指纹时, 按指纹去 data/images/ 反查已存档的原图,
+    # 避免"样本入库了但报告没有缩略图"这种只有图纸没有图的情况
+    if not sample['file_path'] and sample['image_hash']:
+        hit = next(Path(_store().images_dir).glob('%s.*' % sample['image_hash']), None)
+        if hit is not None:
+            sample['file_path'] = str(hit)
 
     batch_name = payload.get('batch_name')
     batch_id = payload.get('batch_id')

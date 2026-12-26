@@ -586,6 +586,9 @@ async function batchMainGo(idx) {
       calibration: data.calibration || null,
       structured_judgment: data.structured_judgment || null,
       evidence: data.evidence || [],
+      // 复核页调出的样本也要带上原图路径与指纹, 否则再保存到批次时报告没有缩略图
+      file_path: data.file_path || data.image_path || '',
+      image_hash: data.image_hash || '',
     }
     editOuter.value = data.outer ? JSON.parse(JSON.stringify(data.outer)) : null
     editInner.value = data.inner ? JSON.parse(JSON.stringify(data.inner)) : null
@@ -1265,6 +1268,9 @@ async function pickReviewSample(name) {
       calibration: data.calibration || null,
       structured_judgment: data.structured_judgment || null,
       evidence: data.evidence || [],
+      // 同 581 行: 复核调出的样本保存到批次时要带上原图, 报告才有缩略图
+      file_path: data.file_path || data.image_path || '',
+      image_hash: data.image_hash || '',
     }
     editOuter.value = data.outer ? JSON.parse(JSON.stringify(data.outer)) : null
     editInner.value = data.inner ? JSON.parse(JSON.stringify(data.inner)) : null
