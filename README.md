@@ -40,7 +40,7 @@
 
 ```bash
 # 1. 拉代码
-git clone https://github.com/kekyu/industrial_yolo_crimp.git
+git clone https://github.com/kekyu/industrial_yolo_crimp_new.git
 cd industrial_yolo_crimp
 
 # 2. 装后端依赖（Python 3.14 实测，建议 3.11+）
@@ -70,7 +70,7 @@ cd ..\..
 模型权重 `models/best.onnx` 已随仓库提交，检测、测量、判定、回归全部是本地功能：
 
 ```bash
-git clone https://github.com/kekyu/industrial_yolo_crimp.git
+git clone https://github.com/kekyu/industrial_yolo_crimp_new.git
 cd industrial_yolo_crimp
 python -m venv .venv
 .venv\Scripts\activate
@@ -137,7 +137,7 @@ sudo apt install -y fonts-wqy-zenhei   # 或 fonts-noto-cjk / fonts-wqy-microhei
 
 | 步骤 | 命令 | 实测耗时 | 备注 |
 |---|---|---|---|
-| 2. 拉代码 | `git clone git@github.com:kekyu/industrial_yolo_crimp.git` | 117 秒 | 91.28 MiB，834 KiB/s；SSH 22 端口不通，走 `ssh.github.com:443` + 本机代理 |
+| 2. 拉代码 | `git clone git@github.com:kekyu/industrial_yolo_crimp_new.git` | 117 秒 | 91.28 MiB，834 KiB/s；SSH 22 端口不通，走 `ssh.github.com:443` + 本机代理 |
 | 3. 建虚拟环境 | `python3.12 -m venv .venv` | 1 秒 | — |
 | 4. 装后端依赖 | `pip install --no-index --find-links ~/wheels -r requirements.txt` | 22 秒 | 62 个离线 wheel（418 MB），torch 为 `2.16.0+cpu`，不含任何 `nvidia-*` 包 |
 | 5. 前端安装与构建 | `cd workbench/frontend && npm install --registry=https://registry.npmmirror.com && npm run build` | 5 秒 + 8 秒 | npm 走国内镜像；vite 构建 2198 个模块 |
